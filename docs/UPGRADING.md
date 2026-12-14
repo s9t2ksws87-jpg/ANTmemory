@@ -7,7 +7,7 @@
 1. Close the MCP clients and run `./runtime/bin/antmemory.exe drain` in the old installation, so its daemon stops.
 2. Back up `stores/` and `runtime/workspaces.json`.
 3. Either extract the 6.0.0 ZIP over the old folder (it does not contain `stores/` or `runtime/workspaces.json`), or extract it into a new folder and copy `stores/` and `runtime/workspaces.json` there.
-4. Run `python scripts/setup_clients.py --lang en` (or `ja`) to see what changes, then again with `--apply`. It points every client at the new executable, replaces the older work-room section of the global instructions and adds the Claude Code hooks. Without Python, follow "Set up clients by hand" in the README.
+4. Run `python scripts/setup_clients.py --lang en` (or `ja`) to see what changes, then again with `--apply`. It points every client at the new executable, replaces the older work-room section of the global instructions and adds ANTmemory's hooks for Claude Code, Codex and Antigravity (Codex asks you to trust new hooks once). Without Python, follow "Set up clients by hand" in the README.
 5. Restart the clients. The 4.x tool names still answer, so older notes and habits keep working.
 
 Going back to 4.0.0 on a store that 6.0 has written to was not tested. To go back, stop 6.0 the same way and restore the backup from step 2 into the 4.0.0 installation.
