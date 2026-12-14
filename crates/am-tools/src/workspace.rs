@@ -281,10 +281,11 @@ pub fn slug_for(layout: &Layout, abs: &Path) -> Result<String, String> {
         }
     };
     let mut reg = read_registry(layout)?;
-    for (slug, recorded) in &reg {
-        if norm(Path::new(recorded)) == norm(abs) {
-            return Ok(slug.clone());
-        }
+    // 綴りだけ違う同じフォルダ（8.3 の短い名前など）にも同じ slug を返す。別の slug にすると、同じフォルダに 2 つ目の DB ができる。
+    let known = reg.iter().find(|(_, recorded)| norm(Path::new(recorded.as_str())) == norm(abs))
+        .or_else(|| reg.iter().find(|(_, recorded)| same_root(Path::new(recorded.as_str()), abs)));
+    if let Some((slug, _)) = known {
+        return Ok(slug.clone());
     }
     let base = sanitize(&abs.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
     let slug = if reg.contains_key(&base) { format!("{base}-{}", short_hash(abs)) } else { base };
@@ -309,9 +310,15 @@ pub fn slug_for(layout: &Layout, abs: &Path) -> Result<String, String> {
     Ok(slug)
 }
 
-/// 2つのrootが同じフォルダか（大文字小文字・区切り・末尾の区切りを無視）。
+/// 2つのrootが同じフォルダか（大文字小文字・区切り・末尾の区切りを無視）。綴りが同じならそれで決まる。違う時だけ、正式な形（Windows の 8.3 の短い名前 `RUNNER~1` を長い名前に）に
+/// そろえて比べ直す。目印から見つけた root は渡された綴りのまま、`.antmemory-workspace` から辿った root は正式な形で返るので、
+/// 同じフォルダを別の部屋と判定していた（GitHub の Windows の一時フォルダで試験が落ちて分かった。2026-12-15）。
 pub fn same_root(a: &Path, b: &Path) -> bool {
-    norm(a) == norm(b)
+    if norm(a) == norm(b) {
+        return true;
+    }
+    let canonical = |p: &Path| std::fs::canonicalize(p).map(|c| plain_canonical_path(&c));
+    matches!((canonical(a), canonical(b)), (Ok(x), Ok(y)) if norm(&x) == norm(&y))
 }
 
 pub fn lookup_root(layout: &Layout, slug: &str) -> Result<Option<PathBuf>, String> {
