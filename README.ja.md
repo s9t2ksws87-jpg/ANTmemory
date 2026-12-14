@@ -22,7 +22,7 @@ python scripts/setup_clients.py --lang ja --apply   # 書き込む
 
 4. クライアントを起動し直します。Agent は入ると部屋の板を見ます。全体指示により、作業の始めに `show_board()` と `search_context(...)` を呼び、最後の返答の前に `write_context(...)` でメモを残します。
 
-スクリプトは、このマシンの Claude Code・Codex・Antigravity・Hermes を探します。見つかったそれぞれについて、MCP サーバー `ant-memory` の登録、全体指示への仕事部屋の節の書き込み、ANTmemory の hook の追加（Claude Code だけ）をします。あわせて言語を `runtime/settings.json` に書きます。触るのは `ant-memory` の項目・仕事部屋の節・ANTmemory 自身の hook だけです。変えたファイルは、どれも隣に `<名前>.bak-antmemory-<日時>` として残します。書き込む前にクライアントを閉じてください（Claude Code は動いている間 `~/.claude.json` を書き直します）。一つだけ設定するなら `--only codex`（重ねて指定できます）を付けます。一部を外すなら `--no-hooks`・`--no-instructions`・`--no-mcp` です。Python が無い場合は [手で設定する](#手で設定する) の手順に従ってください。
+スクリプトは、このマシンの Claude Code・Codex・Antigravity・Hermes を探します。見つかったそれぞれについて、MCP サーバー `ant-memory` の登録、全体指示への仕事部屋の節の書き込み、ANTmemory の hook の追加（Claude Code・Codex・Antigravity）をします。Codex は、新しい hook を Codex の Settings > Hooks で一度信頼するまで動かしません。あわせて言語を `runtime/settings.json` に書きます。触るのは `ant-memory` の項目・仕事部屋の節・ANTmemory 自身の hook だけです。変えたファイルは、どれも隣に `<名前>.bak-antmemory-<日時>` として残します。書き込む前にクライアントを閉じてください（Claude Code は動いている間 `~/.claude.json` を書き直します）。一つだけ設定するなら `--only codex`（重ねて指定できます）を付けます。一部を外すなら `--no-hooks`・`--no-instructions`・`--no-mcp` です。Python が無い場合は [手で設定する](#手で設定する) の手順に従ってください。
 
 ZIP には、exe・CPU 用 ONNX Runtime・日本語の検索モデル（INT8 Ruri）・英語の検索モデル（all-MiniLM-L6-v2）が入っています。普段使うのに Node.js・npm・Rust・クラウドのサービス・初回のダウンロードは要りません。それぞれの部品は元のライセンスのままです。
 
@@ -67,10 +67,29 @@ args = ["serve"]
 env = { ANT_MEMORY_CLIENT = "codex" }
 ```
 
+hook は任意で、`~/.codex/hooks.json` に書きます（その後 Codex の Settings > Hooks で信頼します）。Windows の Codex は hook を PowerShell で動かすので、先頭に `&` が要ります（ほかの OS では付けません）。どのグループも `"hooks": [{"type": "command", "command": "& \"C:/tools/ANTmemory/runtime/bin/antmemory.exe\" hook --client codex", "timeout": 10}]` です。
+
+| 出来事 | matcher |
+| --- | --- |
+| `SessionStart` | `startup\|resume\|clear\|fork` |
+| `PostCompact` | `*` |
+| `PreToolUse` | `^mcp__ant[-_]memory__.*$` |
+| `PostToolUse` | `^(Bash\|apply_patch\|Read\|Edit\|Write\|MultiEdit\|NotebookEdit\|view_image\|mcp__filesystem__read_(file\|text_file))$` |
+
 **Antigravity**：`~/.gemini/config/mcp_config.json`（前の版は `~/.gemini/antigravity/mcp_config.json`）の `mcpServers` に足します。
 
 ```json
 "ant-memory": {"command": "C:/tools/ANTmemory/runtime/bin/antmemory.exe", "args": ["serve"], "env": {"ANT_MEMORY_CLIENT": "antigravity"}}
+```
+
+hook は任意で、`~/.gemini/config/hooks.json` にこの項目を足します。
+
+```json
+"ant-memory-native-v4": {
+  "SessionStart": [{"type": "command", "command": "\"C:/tools/ANTmemory/runtime/bin/antmemory.exe\" hook --client antigravity --event SessionStart", "timeout": 10}],
+  "PreToolUse": [{"matcher": "^(call_mcp_tool|mcp__ant[-_]memory__.*|mcp_ant[-_]memory_.*)$", "hooks": [{"type": "command", "command": "\"C:/tools/ANTmemory/runtime/bin/antmemory.exe\" hook --client antigravity --event PreToolUse", "timeout": 10}]}],
+  "PostToolUse": [{"matcher": "^(read_file|write_file|edit_file|view_file|write_to_file|replace_file_content|multi_replace_file_content)$", "hooks": [{"type": "command", "command": "\"C:/tools/ANTmemory/runtime/bin/antmemory.exe\" hook --client antigravity --event PostToolUse", "timeout": 10}]}]
+}
 ```
 
 **Hermes**：Hermes のフォルダ（`HERMES_HOME`。Windows では多くの場合 `%LOCALAPPDATA%\hermes`、ほかは `~/.hermes`）の `config.yaml` の `mcp_servers` に足します。

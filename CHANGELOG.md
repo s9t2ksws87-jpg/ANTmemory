@@ -14,7 +14,7 @@ The memory becomes a work room: what agents could not see from the workspace (th
 - **Less repetition.** On Claude Code, `show_board` folds what the entry instructions already showed, and search footers are not repeated within one conversation generation.
 - **English.** ANTmemory's own text, tool descriptions, errors and `--help` are available in English, chosen by `runtime/settings.json` (`"lang": "en"`) or `ANT_MEMORY_LANG`. English uses the all-MiniLM-L6-v2 search model, now included in the ZIP.
 - **Token estimate** recalibrated against real tokens (about 2.8 ASCII characters per token, about 1.16 tokens per other character); default budgets were raised by the same ratio so replies keep their size (search ~1,400 estimated tokens).
-- **Setup.** `scripts/setup_clients.py` registers the MCP server, writes the global instructions and the Claude Code hooks for Claude Code, Codex, Antigravity and Hermes, with a preview, backups, and a manual alternative in the README.
+- **Setup.** `scripts/setup_clients.py` registers the MCP server, writes the global instructions for Claude Code, Codex, Antigravity and Hermes, and the hooks for Claude Code, Codex and Antigravity, with a preview, backups, and a manual alternative in the README.
 - Fixes: workspace routing when the registry is unreadable or names only a folder, Antigravity routing, stronger evidence for overall goals, read provenance across reconnections, owner-only daemon socket on Unix, anchor excerpts limited to the workspace, only the installed executable may replace the daemon, orphaned shims stop, malformed transcript rows are skipped individually, maintenance runs without the workspace lock, one-shot `antmemory call` connections are recorded.
 
 ## 4.0.0 — 2026-10-25

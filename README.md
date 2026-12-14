@@ -22,7 +22,7 @@ python scripts/setup_clients.py --lang en --apply   # write
 
 4. Restart the clients. On entering, an agent sees the room's board; the global instructions tell it to call `show_board()` and `search_context(...)` first and to leave a note with `write_context(...)` before its final reply.
 
-The script finds Claude Code, Codex, Antigravity and Hermes on this machine and, for each one, registers the MCP server `ant-memory`, writes the work-room section into the client's global instructions, and (Claude Code only) adds ANTmemory's hooks. It also writes the language to `runtime/settings.json`. It touches only the `ant-memory` entry, the work-room section and ANTmemory's own hooks, and keeps every changed file beside itself as `<name>.bak-antmemory-<time>`. Close the clients before applying: Claude Code rewrites `~/.claude.json` while it runs. Use `--only codex` (repeatable) for one client, `--no-hooks`, `--no-instructions` or `--no-mcp` to skip a part. No Python? Follow [Set up clients by hand](#set-up-clients-by-hand).
+The script finds Claude Code, Codex, Antigravity and Hermes on this machine and, for each one, registers the MCP server `ant-memory`, writes the work-room section into the client's global instructions, and adds ANTmemory's hooks (Claude Code, Codex, Antigravity). Codex runs new hooks only after you trust them once in Codex (Settings > Hooks). It also writes the language to `runtime/settings.json`. It touches only the `ant-memory` entry, the work-room section and ANTmemory's own hooks, and keeps every changed file beside itself as `<name>.bak-antmemory-<time>`. Close the clients before applying: Claude Code rewrites `~/.claude.json` while it runs. Use `--only codex` (repeatable) for one client, `--no-hooks`, `--no-instructions` or `--no-mcp` to skip a part. No Python? Follow [Set up clients by hand](#set-up-clients-by-hand).
 
 The ZIP contains the executable, the ONNX Runtime CPU libraries, the Japanese search model (INT8 Ruri) and the English search model (all-MiniLM-L6-v2). Normal use needs no Node.js, npm, Rust, cloud service or first-run download. Components keep their own licenses.
 
@@ -67,10 +67,29 @@ args = ["serve"]
 env = { ANT_MEMORY_CLIENT = "codex" }
 ```
 
+Optional hooks in `~/.codex/hooks.json` (then trust them in Codex: Settings > Hooks). On Windows Codex runs hooks through PowerShell, hence the leading `&`; elsewhere leave it out. Each group has `"hooks": [{"type": "command", "command": "& \"C:/tools/ANTmemory/runtime/bin/antmemory.exe\" hook --client codex", "timeout": 10}]`:
+
+| Event | matcher |
+| --- | --- |
+| `SessionStart` | `startup\|resume\|clear\|fork` |
+| `PostCompact` | `*` |
+| `PreToolUse` | `^mcp__ant[-_]memory__.*$` |
+| `PostToolUse` | `^(Bash\|apply_patch\|Read\|Edit\|Write\|MultiEdit\|NotebookEdit\|view_image\|mcp__filesystem__read_(file\|text_file))$` |
+
 **Antigravity**: `mcpServers` in `~/.gemini/config/mcp_config.json` (older versions: `~/.gemini/antigravity/mcp_config.json`):
 
 ```json
 "ant-memory": {"command": "C:/tools/ANTmemory/runtime/bin/antmemory.exe", "args": ["serve"], "env": {"ANT_MEMORY_CLIENT": "antigravity"}}
+```
+
+Optional hooks: add this key to `~/.gemini/config/hooks.json`:
+
+```json
+"ant-memory-native-v4": {
+  "SessionStart": [{"type": "command", "command": "\"C:/tools/ANTmemory/runtime/bin/antmemory.exe\" hook --client antigravity --event SessionStart", "timeout": 10}],
+  "PreToolUse": [{"matcher": "^(call_mcp_tool|mcp__ant[-_]memory__.*|mcp_ant[-_]memory_.*)$", "hooks": [{"type": "command", "command": "\"C:/tools/ANTmemory/runtime/bin/antmemory.exe\" hook --client antigravity --event PreToolUse", "timeout": 10}]}],
+  "PostToolUse": [{"matcher": "^(read_file|write_file|edit_file|view_file|write_to_file|replace_file_content|multi_replace_file_content)$", "hooks": [{"type": "command", "command": "\"C:/tools/ANTmemory/runtime/bin/antmemory.exe\" hook --client antigravity --event PostToolUse", "timeout": 10}]}]
+}
 ```
 
 **Hermes**: `mcp_servers` in `config.yaml` in the Hermes folder (`HERMES_HOME`; on Windows usually `%LOCALAPPDATA%\hermes`, elsewhere `~/.hermes`):

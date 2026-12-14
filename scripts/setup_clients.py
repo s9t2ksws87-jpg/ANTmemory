@@ -7,7 +7,8 @@
 For each client found on this machine it:
   1. registers the MCP server "ant-memory": <this folder>/runtime/bin/antmemory(.exe) serve, env ANT_MEMORY_CLIENT=<client>
   2. writes the work-room section into the client's global instructions (scripts/global_instructions[.en].md)
-  3. Claude Code only: adds the hooks that let ANTmemory see conversation generations and file reads
+  3. adds ANTmemory's hooks (Claude Code, Codex, Antigravity), which let it see conversation generations and the files
+     an agent read or edited. Codex asks you to trust new hooks once (in Codex: Settings > Hooks).
 and once for this installation:
   4. writes the language to <this folder>/runtime/settings.json (every client shares one daemon, so the language is per installation)
 
@@ -32,6 +33,17 @@ SOURCES = {'ja': ROOT / 'scripts' / 'global_instructions.md', 'en': ROOT / 'scri
 HEADINGS = ('## 仕事部屋（ant-memory）', '## Work room (ant-memory)', '## 永続メモリ（ant-memory）')
 CLIENTS = ('claude-code', 'codex', 'antigravity', 'hermes')
 CLAUDE_HOOKS = {'SessionStart': None, 'UserPromptSubmit': None, 'PostToolUse': 'Read|Edit|Write|MultiEdit|NotebookEdit'}
+# Codex and Antigravity: the same groups the development installer (install_native_hooks.py) has used since 4.x.
+CODEX_HOOKS = {
+    'SessionStart': 'startup|resume|clear|fork',
+    'PostCompact': '*',
+    'PreToolUse': r'^mcp__ant[-_]memory__.*$',
+    'PostToolUse': r'^(Bash|apply_patch|Read|Edit|Write|MultiEdit|NotebookEdit|view_image|mcp__filesystem__read_(file|text_file))$',
+}
+ANTIGRAVITY_HOOKS_KEY = 'ant-memory-native-v4'  # the name existing installations use; kept so they are updated, not doubled
+ANTIGRAVITY_PRE = r'^(call_mcp_tool|mcp__ant[-_]memory__.*|mcp_ant[-_]memory_.*)$'
+ANTIGRAVITY_POST = r'^(read_file|write_file|edit_file|view_file|write_to_file|replace_file_content|multi_replace_file_content)$'
+HOOK_COMMAND = re.compile(r'antmemory(?:\.exe)?"?\s+hook\b')
 
 
 class Plan:
@@ -256,7 +268,7 @@ def claude_hooks(plan: Plan, path: Path):
         found = False
         for group in groups:
             for h in group.get('hooks', []):
-                if re.search(r'antmemory(?:\.exe)?"?\s+hook\b', h.get('command', '')):
+                if HOOK_COMMAND.search(h.get('command', '')):
                     h['command'] = command
                     found = True
         if not found:
@@ -268,6 +280,50 @@ def claude_hooks(plan: Plan, path: Path):
     if old is not None and json.loads(old) == data:
         new = old
     plan.change('claude-code', 'hooks', path, old, new, 'add hooks' if old is None or 'antmemory' not in old else 'update hooks')
+
+
+def codex_hooks(plan: Plan, path: Path):
+    old = read(path)
+    data = json.loads(old) if old and old.strip() else {}
+    hooks = data.setdefault('hooks', {})
+    command = f'"{exe_text()}" hook --client codex'
+    if os.name == 'nt':
+        command = '& ' + command  # Codex runs hooks through PowerShell on Windows; a quoted path alone is not a call
+    for event, matcher in CODEX_HOOKS.items():
+        groups = hooks.setdefault(event, [])
+        found = False
+        for group in groups:
+            for h in group.get('hooks', []):
+                if HOOK_COMMAND.search(h.get('command', '')):
+                    h['command'] = command
+                    found = True
+        if not found:
+            groups.append({'matcher': matcher, 'hooks': [{'type': 'command', 'command': command, 'timeout': 10}]})
+    new = json.dumps(data, ensure_ascii=False, indent=2) + '\n'
+    if old is not None and json.loads(old) == data:
+        new = old
+    plan.change('codex', 'hooks', path, old, new, 'update hooks' if old and 'antmemory' in old else 'add hooks')
+    if new != old:
+        plan.note('Codex: trust the new ANTmemory hooks once in Codex (Settings > Hooks); until then Codex does not run them.')
+
+
+def antigravity_hooks(plan: Plan, path: Path):
+    old = read(path)
+    data = json.loads(old) if old and old.strip() else {}
+
+    def handler(event: str) -> dict:
+        return {'type': 'command', 'command': f'"{exe_text()}" hook --client antigravity --event {event}', 'timeout': 10}
+
+    before = data.get(ANTIGRAVITY_HOOKS_KEY)
+    data[ANTIGRAVITY_HOOKS_KEY] = {
+        'SessionStart': [handler('SessionStart')],
+        'PreToolUse': [{'matcher': ANTIGRAVITY_PRE, 'hooks': [handler('PreToolUse')]}],
+        'PostToolUse': [{'matcher': ANTIGRAVITY_POST, 'hooks': [handler('PostToolUse')]}],
+    }
+    new = json.dumps(data, ensure_ascii=False, indent=2) + '\n'
+    if old is not None and json.loads(old) == data:
+        new = old
+    plan.change('antigravity', 'hooks', path, old, new, 'update hooks' if before else 'add hooks')
 
 
 # ---- language --------------------------------------------------------------------------------------------------
@@ -344,12 +400,19 @@ def main() -> int:
                 mcp_codex(plan, home / '.codex' / 'config.toml')
             if not a.no_instructions:
                 instructions(plan, client, home / '.codex' / 'AGENTS.md', block)
+            if not a.no_hooks:
+                codex_hooks(plan, home / '.codex' / 'hooks.json')
         elif client == 'antigravity':
             if not a.no_mcp:
                 config = gemini_config if gemini_config.is_dir() else home / '.gemini' / 'antigravity'
                 mcp_json(plan, client, config / 'mcp_config.json', typed=False)
             if not a.no_instructions:
                 instructions(plan, client, home / '.gemini' / 'GEMINI.md', block)
+            if not a.no_hooks:
+                if gemini_config.is_dir():
+                    antigravity_hooks(plan, gemini_config / 'hooks.json')
+                else:
+                    plan.note('Antigravity: hooks are set up only where ~/.gemini/config exists (newer Antigravity); skipped.')
         elif client == 'hermes':
             if not a.no_mcp:
                 mcp_hermes(plan, hh / 'config.yaml')
