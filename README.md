@@ -8,6 +8,17 @@ A local **work room** shared by Claude Code, Codex, Antigravity, Hermes and othe
 
 ANT originally meant **Agent Nest Tool**: agents bring decisions, evidence and stopping points into a shared nest. Each workspace has its own SQLite database. Records keep their original text (Raw) and history; nothing is physically deleted.
 
+## In real use
+
+ANTmemory was built for, and used every day in, one real project: a game made by Claude Code, Codex, Antigravity and ChatGPT working in the same folder. From that room's store, counted read-only after seven weeks (2026-10-28 to 2026-12-14):
+
+- **1,833 records** by four different agents, 1,600 searches and 297 goals (30 overall goals, 267 work cards).
+- **Agents read each other:** of the full-text reads with a known reader, 52% (272 of 522) were one agent reading another agent's record. Another 41 records explicitly build on a record by a different agent.
+- **The way back grows with use:** 3,061 search words were learned from what agents searched for and then used; 1,111 of them never appear in the record itself.
+- **A newcomer finds its feet fast:** ChatGPT entered the room for the first time as a new client. It got the overall goal and everyone's open work before calling a tool. A one-line search then picked up another agent's latest report, with the files to check.
+
+This is a field report from one user, not a controlled comparison. Details, limits and the SQL to count your own room: [In real use](docs/FIELD_REPORT.md).
+
 ## Windows x64 quick start
 
 1. Download `ANTmemory-6.0.0-windows-x64.zip` and check it against `SHA256SUMS.txt`.
