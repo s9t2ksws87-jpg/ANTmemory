@@ -1,13 +1,27 @@
-# Upgrade public 2.x to ANTmemory 4
+# Upgrading ANTmemory
 
-V4 changes the runtime/storage layout. Keep an offline backup of the whole stores/ directory and runtime/workspaces.json, plus the old release. Never run both generations against one installation.
+## From 4.x to 6.0
+
+6.0 keeps the 4.x store format (`stores/<workspace>/v4.db`) and opens it in place; no migration step is needed. What was tested: a record, its Raw, a posted card and a shared value written by the 4.0.0 executable are found and read unchanged by 6.0.0 (`smoke_mcp.py --upgrade-from`).
+
+1. Close the MCP clients and run `./runtime/bin/antmemory.exe drain` in the old installation, so its daemon stops.
+2. Back up `stores/` and `runtime/workspaces.json`.
+3. Either extract the 6.0.0 ZIP over the old folder (it does not contain `stores/` or `runtime/workspaces.json`), or extract it into a new folder and copy `stores/` and `runtime/workspaces.json` there.
+4. Run `python scripts/setup_clients.py --lang en` (or `ja`) to see what changes, then again with `--apply`. It points every client at the new executable, replaces the older work-room section of the global instructions and adds the Claude Code hooks. Without Python, follow "Set up clients by hand" in the README.
+5. Restart the clients. The 4.x tool names still answer, so older notes and habits keep working.
+
+Going back to 4.0.0 on a store that 6.0 has written to was not tested. To go back, stop 6.0 the same way and restore the backup from step 2 into the 4.0.0 installation.
+
+## From public 2.x
+
+Version 4 changed the runtime and storage layout, and 6.0 keeps it. Keep an offline backup of the whole stores/ directory and runtime/workspaces.json, plus the old release. Never run both generations against one installation.
 
 The CLI calls the older store.db format **v3** internally; its importer also handles public 2.x native databases. The public-2.x fixture verifies Raw, withdrawal, state and unmapped rows; it is not proof that every user's database is already migrated. Old source remains at tag v2.0.0 and legacy/v2/.
 
 ## Windows procedure
 
 1. Stop MCP clients using the old installation. Back up stores/ and the workspace registry. An offline folder copy or SQLite backup API retains WAL data; copying only a live main DB file may not.
-2. Extract the complete V4 ZIP into a new folder. Copy the backed-up stores/ and registry into that folder, retaining the original backup. Use another copy for rehearsal when possible.
+2. Extract the complete 6.0 ZIP into a new folder. Copy the backed-up stores/ and registry into that folder, retaining the original backup. Use another copy for rehearsal when possible.
 3. Open PowerShell in the new installation and rehearse a store conversion:
 
 ```powershell
@@ -33,8 +47,10 @@ Old stores/snapshots remain. Already-running old launchers do not gain new freez
 
 ## Rollback
 
-Stop V4 before using the old release. If no new V4 data needs retaining, restore the offline pre-upgrade backup. Otherwise use export-v3 --store my-project --out C:/recovery/store.db against the final migration snapshot, inspect its verification, and keep the V4 data/reports. Supplemental export tables retain V4-only data; goal cards and connection observations do not acquire identical 2.x behavior.
+Stop the new version before using the old release. If no new data needs retaining, restore the offline pre-upgrade backup. Otherwise use export-v3 --store my-project --out C:/recovery/store.db against the final migration snapshot, inspect its verification, and keep the new data and reports. Supplemental export tables retain data only the new format has; goal cards and connection observations do not acquire identical 2.x behavior.
 
 ## 日本語の要点
 
-旧クライアント停止→フォルダ全体のバックアップ→新しい配置へコピー→予行照合→凍結と最終変換→点検→MCP再接続の順です。CLI内の「v3」は公開2.xのnative DBも含む旧形式の呼称です。store.dbを消して置換する手順ではありません。停止未確認や照合失敗のまま進めず、切戻しでも両世代を同時起動しません。
+**4.x から 6.0**：保存の形式は同じで、移行の手順は要りません。クライアントを閉じて旧版で `antmemory drain`→`stores/` と `runtime/workspaces.json` をバックアップ→6.0 の ZIP を展開（上書きでも新しいフォルダでもよい。ZIP に `stores/` の中身と対応表は入っていません）→`python scripts/setup_clients.py --lang ja` で確かめて `--apply`→クライアントを起動し直す、の順です。4.0.0 が書いた記録・原文・札・共有の値を 6.0.0 が読めることを確かめています。6.0 が書いた後に 4.0.0 へ戻すことは試していないので、戻すならバックアップを使います。
+
+**公開 2.x から**：旧クライアント停止→フォルダ全体のバックアップ→新しい配置へコピー→予行照合→凍結と最終変換→点検→MCP再接続の順です。CLI内の「v3」は公開2.xのnative DBも含む旧形式の呼称です。store.dbを消して置換する手順ではありません。停止未確認や照合失敗のまま進めず、切戻しでも両世代を同時起動しません。

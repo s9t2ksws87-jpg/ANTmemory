@@ -5,6 +5,7 @@
 
 pub mod anchor;
 pub mod command;
+pub mod lang;
 pub mod legacy;
 
 use serde::{Deserialize, Serialize};

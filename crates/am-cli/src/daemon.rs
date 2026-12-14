@@ -14,7 +14,7 @@ use am_store::{query, Store};
 use am_tools::ctx::{new_id, Session, Workspace};
 use am_tools::mcp::Conn;
 use am_tools::workspace::{lookup_root, Layout, Resolved};
-use interprocess::local_socket::{prelude::*, GenericNamespaced, ListenerOptions, Stream};
+use interprocess::local_socket::{prelude::*, Stream};
 
 use crate::ipc::{self, Hello, HelloReply};
 
@@ -23,6 +23,7 @@ const IDLE_EXIT: Duration = Duration::from_secs(30 * 60);
 const EMBED_BATCH: i64 = 16;
 /// 手入れ（バックアップ・checkpoint・ログの回転）の間隔。
 const MAINTAIN_EVERY: Duration = Duration::from_secs(6 * 3600);
+const FACILITY_EVERY: Duration = Duration::from_secs(60);
 /// 計算・公開に失敗した記憶を、次に試すまでの間。
 const EMBED_RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
 
@@ -37,6 +38,8 @@ struct Daemon {
     last_active: Mutex<Instant>,
     draining: AtomicBool,
     log: Mutex<Option<std::fs::File>>,
+    /// 設備の点検の結果。開いた全workspaceの板と status が同じものを読む。
+    facility: Arc<Mutex<Vec<String>>>,
 }
 
 impl Daemon {
@@ -57,11 +60,30 @@ impl Daemon {
 
     /// workspaceのv4 DBを開く。v3のstore.dbだけがある間は開かない（記録がv3とv4に分かれないように）。
     fn workspace(&self, r: &Resolved) -> Result<Arc<Mutex<Workspace>>, String> {
-        let mut map = self.workspaces.lock().map_err(|_| "workspaceの表が壊れた".to_string())?;
+        // shim・hookから届いたslugを、そのまま stores/<slug> のパスにしない。
+        if !am_tools::workspace::valid_slug(&r.slug) {
+            let why = tr!("slug「{}」はstoreの名前として使えない", "slug \"{}\" cannot be used as a store name", r.slug);
+            self.log(&format!("refused: {why}"));
+            return Err(why);
+        }
+        // registryを読めないときは、フォルダとの対応を確かめられないので開かない（別のworkspaceのDBへつながない）。
+        // 名前だけの指定（ANT_MEMORY_WORKSPACE=名前）は照合するフォルダが無いので、rootが不明のまま開く。
+        let registered = match lookup_root(&self.layout, &r.slug) {
+            Ok(root) => root,
+            Err(e) if r.root.is_none() && r.source.starts_with("env:ANT_MEMORY_WORKSPACE(") => {
+                self.log(&format!("registry unreadable; open name-only slug={} without root: {e}", r.slug));
+                None
+            }
+            Err(e) => {
+                self.log(&format!("refused: {e}"));
+                return Err(e);
+            }
+        };
+        let mut map = self.workspaces.lock().map_err(|_| pick!("workspaceの表が壊れた", "the workspace table is broken").to_string())?;
         // 同じslugで別のフォルダが届いたら、そのstoreを渡さない（別のworkspaceの記憶が混ざらないように。独立レビュー I1）。
         let mismatch = |known: Option<&std::path::Path>| match (known, r.root.as_deref()) {
-            (Some(k), Some(got)) if !am_tools::workspace::same_root(k, got) => Some(format!(
-                "slug「{}」は {} のstoreだが、{} から接続された。registry（runtime/workspaces.json）の対応を確かめる",
+            (Some(k), Some(got)) if !am_tools::workspace::same_root(k, got) => Some(tr!(
+                "slug「{}」は {} のstoreだが、{} から接続された。registry（runtime/workspaces.json）の対応を確かめる", "slug \"{}\" is the store of {}, but was connected from {}. Check the mapping in the registry (runtime/workspaces.json)",
                 r.slug,
                 k.display(),
                 got.display()
@@ -70,7 +92,7 @@ impl Daemon {
         };
         if let Some(w) = map.get(&r.slug) {
             let mut cached = lock_ws(w);
-            let known = cached.root.clone().or_else(|| lookup_root(&self.layout, &r.slug));
+            let known = cached.root.clone().or_else(|| registered.clone());
             if let Some(why) = mismatch(known.as_deref()) {
                 self.log(&format!("refused: {why}"));
                 return Err(why);
@@ -82,7 +104,7 @@ impl Daemon {
             }
             return Ok(w.clone());
         }
-        if let Some(why) = mismatch(lookup_root(&self.layout, &r.slug).as_deref()) {
+        if let Some(why) = mismatch(registered.as_deref()) {
             self.log(&format!("refused: {why}"));
             return Err(why);
         }
@@ -91,20 +113,22 @@ impl Daemon {
         let store = if v4.exists() {
             Store::open(&v4, false).map_err(|e| format!("{}: {e}", v4.display()))?
         } else if dir.join("store.db").exists() {
-            return Err(format!(
-                "workspace「{}」はまだv3のstore.dbで動いている。`antmemory cutover freeze` → `antmemory migrate --final` で移してから使う（v3とv4で記録が分かれないように）",
+            return Err(tr!(
+                "workspace「{}」はまだv3のstore.dbで動いている。`antmemory cutover freeze` → `antmemory migrate --final` で移してから使う（v3とv4で記録が分かれないように）", "workspace \"{}\" still runs on the v3 store.db. Move it with `antmemory cutover freeze` → `antmemory migrate --final` before use (so records do not split between v3 and v4)",
                 r.slug
             ));
         } else {
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             Store::create_with_model(&v4, &ipc::build_id(), Some(am_store::v3read::MODEL_ID)).map_err(|e| e.to_string())?
         };
-        let root = r.root.clone().or_else(|| lookup_root(&self.layout, &r.slug));
-        let mut ws = Workspace::new(&r.slug, root, store, self.embedder.clone(), self.embed_note.clone(), &ipc::build_id()).map_err(|e| e.to_string())?;
+        let root = r.root.clone().or(registered);
+        let mut ws = Workspace::new(&r.slug, root, store, self.embedder.clone(), self.embed_note.clone(), &ipc::build_id())
+            .map_err(|e| e.to_string())?;
         let tx = self.embed_tx.lock().map_err(|_| "worker".to_string())?.clone();
         ws.notify_write = Some(Box::new(move |slug: &str, _id: &str| {
             tx.send(slug.to_string()).ok();
         }));
+        ws.facility = Some(self.facility.clone());
         let w = Arc::new(Mutex::new(ws));
         map.insert(r.slug.clone(), w.clone());
         self.log(&format!("open workspace slug={} source={}", r.slug, r.source));
@@ -115,18 +139,41 @@ impl Daemon {
     }
 }
 
+/// 設備の注意は定期点検ごとに置き換える。ログは変化した時だけ残す。
+fn refresh_facility(d: &Daemon) {
+    let found = crate::maintain::facility(&d.layout.antmemory_root);
+    if let Ok(mut current) = d.facility.lock() {
+        if current.is_empty() != found.is_empty() {
+            match found.is_empty() {
+                true => d.log(pick!("FACILITY ok（前回の注意は解消）", "FACILITY ok (the previous warning is cleared)")),
+                false => found.iter().for_each(|w| d.log(&format!("FACILITY {w}"))),
+            }
+        }
+        *current = found;
+    }
+}
+
 /// 開いている全workspaceの手入れ。失敗はログに残し、daemonは止めない。
+///
+/// workspaceのlock（書き手の接続）は使わない。点検とバックアップは読取り専用の別の接続、WALの書き戻しは待たない別の接続で行う。
+/// lockを持ったまま行うと、DBが大きいほどバックアップの間そのworkspaceのtool呼出しが止まる。
 fn maintenance(d: &Daemon) {
-    let list: Vec<(String, Arc<Mutex<Workspace>>)> =
-        d.workspaces.lock().map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
-    for (slug, w) in list {
+    let list: Vec<String> = d.workspaces.lock().map(|m| m.keys().cloned().collect()).unwrap_or_default();
+    for slug in list {
         let dir = d.layout.store_dir(&slug);
-        let ws = lock_ws(&w);
-        match crate::maintain::quick_check(&ws.store) {
+        let db = dir.join("v4.db");
+        let reader = match Store::open(&db, true) {
+            Ok(s) => s,
+            Err(e) => {
+                d.log(&format!("maintenance open failed slug={slug}: {e}"));
+                continue;
+            }
+        };
+        match crate::maintain::quick_check(&reader) {
             Ok(p) if p.is_empty() => {}
             Ok(p) => {
                 // 壊れた版をバックアップにしない（古い良い版を押し出さない）。
-                d.log(&format!("INTEGRITY slug={slug}: 点検で問題 {}件。バックアップを取らない: {}", p.len(), p.join("; ")));
+                d.log(&tr!("INTEGRITY slug={slug}: 点検で問題 {}件。バックアップを取らない: {}", "INTEGRITY slug={slug}: {} problems found in the check. No backup taken: {}", p.len(), p.join("; ")));
                 continue;
             }
             Err(e) => {
@@ -134,15 +181,20 @@ fn maintenance(d: &Daemon) {
                 continue;
             }
         }
-        match crate::maintain::daily_backup(&dir, &ws.store) {
+        match crate::maintain::daily_backup(&dir, &reader) {
             Ok(Some(p)) => d.log(&format!("backup slug={slug} → {}", p.display())),
             Ok(None) => {}
+            Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock) => {
+                d.log(&format!("backup deferred slug={slug}: {e}"));
+            }
             Err(e) => d.log(&format!("backup failed slug={slug}: {e}")),
         }
-        match crate::maintain::checkpoint(&ws.store) {
-            Ok(cp) if !cp.complete() => {
-                d.log(&format!("checkpoint deferred slug={slug}: {}/{}ページ（読んでいる接続がある）", cp.done_pages, cp.wal_pages))
-            }
+        drop(reader);
+        match crate::maintain::checkpoint_without_waiting(&db) {
+            Ok(cp) if !cp.complete() => d.log(&tr!(
+                "checkpoint deferred slug={slug}: {}/{}ページ（書込か読取りの最中。次の手入れで続ける）", "checkpoint deferred slug={slug}: {}/{} pages (a write or read is in progress; continues at the next maintenance)",
+                cp.done_pages, cp.wal_pages
+            )),
             Ok(_) => {}
             Err(e) => d.log(&format!("checkpoint failed slug={slug}: {e}")),
         }
@@ -187,7 +239,8 @@ fn embed_worker(d: Arc<Daemon>, rx: mpsc::Receiver<String>) {
                     let b = query::missing_embeddings(ws.conn(), &ws.model_id, EMBED_BATCH + skip).unwrap_or_default();
                     (ws.model_id.clone(), b)
                 };
-                let batch: Vec<_> = batch.into_iter().filter(|r| !failed.contains_key(&(slug.clone(), r.0.clone()))).take(EMBED_BATCH as usize).collect();
+                let batch: Vec<_> =
+                    batch.into_iter().filter(|r| !failed.contains_key(&(slug.clone(), r.0.clone()))).take(EMBED_BATCH as usize).collect();
                 if batch.is_empty() {
                     break;
                 }
@@ -195,7 +248,7 @@ fn embed_worker(d: Arc<Daemon>, rx: mpsc::Receiver<String>) {
                 let mut published = 0usize;
                 for (id, topic, tags_json, content, hash) in batch {
                     let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
-                    let text = am_embed::prepare_text(&topic, &tags, &content);
+                    let text = e.prepare_document(&topic, &tags, &content);
                     let v = match e.embed_document(&text) {
                         Ok(v) => v,
                         Err(err) => {
@@ -226,7 +279,10 @@ fn embed_worker(d: Arc<Daemon>, rx: mpsc::Receiver<String>) {
                     }
                 }
                 if published == 0 {
-                    d.log(&format!("embedding: slug={slug} で進まない（{n}件とも失敗）。{}分後に再試行する", EMBED_RETRY_AFTER.as_secs() / 60));
+                    d.log(&tr!(
+                        "embedding: slug={slug} で進まない（{n}件とも失敗）。{}分後に再試行する", "embedding: no progress for slug={slug} (all {n} failed). Retrying in {} min",
+                        EMBED_RETRY_AFTER.as_secs() / 60
+                    ));
                     break;
                 }
                 if (n as i64) < EMBED_BATCH {
@@ -278,7 +334,7 @@ fn handle(d: Arc<Daemon>, stream: Stream) {
     let v: serde_json::Value = match serde_json::from_str(&first) {
         Ok(v) => v,
         Err(e) => {
-            ipc::send_line(&mut send, &serde_json::json!({ "am": "error", "reason": format!("最初の行がJSONでない: {e}") })).ok();
+            ipc::send_line(&mut send, &serde_json::json!({ "am": "error", "reason": tr!("最初の行がJSONでない: {e}", "the first line is not JSON: {e}") })).ok();
             return;
         }
     };
@@ -286,8 +342,8 @@ fn handle(d: Arc<Daemon>, stream: Stream) {
     let mine = ipc::deployment_id(&d.layout);
     let theirs = v.get("deployment").and_then(|x| x.as_str()).unwrap_or("");
     if theirs != mine {
-        let reason = format!(
-            "配置が違う（接続元={theirs}・daemon={mine} root={}）。ANT_MEMORY_ROOT か ANT_MEMORY_PIPE を確かめる",
+        let reason = tr!(
+            "配置が違う（接続元={theirs}・daemon={mine} root={}）。ANT_MEMORY_ROOT か ANT_MEMORY_PIPE を確かめる", "installation mismatch (client={theirs}, daemon={mine} root={}). Check ANT_MEMORY_ROOT or ANT_MEMORY_PIPE",
             d.layout.antmemory_root.display()
         );
         d.log(&format!("refused: {reason}"));
@@ -299,7 +355,11 @@ fn handle(d: Arc<Daemon>, stream: Stream) {
         Some("hello") => {}
         Some("hook") => {
             let r = hook(&d, &v);
-            ipc::send_line(&mut send, &serde_json::json!({ "am": "hook_ok", "ok": r.is_ok(), "note": r.unwrap_or_else(|e| e) })).ok();
+            let reply = match r {
+                Ok((note, context)) => serde_json::json!({ "am": "hook_ok", "ok": true, "note": note, "context": context }),
+                Err(note) => serde_json::json!({ "am": "hook_ok", "ok": false, "note": note }),
+            };
+            ipc::send_line(&mut send, &reply).ok();
             return;
         }
         Some("status") => {
@@ -309,7 +369,8 @@ fn handle(d: Arc<Daemon>, stream: Stream) {
                 &serde_json::json!({ "am": "status", "build": ipc::build_id(), "stamp": ipc::build_stamp(), "pid": std::process::id(),
                     "pipe": ipc::pipe_name(&d.layout), "root": d.layout.antmemory_root.display().to_string(),
                     "connections": d.connections.load(Ordering::SeqCst), "workspaces": ws,
-                    "embedding": d.embedder.is_some(), "embed_note": d.embed_note }),
+                    "facility": d.facility.lock().map(|f| f.clone()).unwrap_or_default(),
+                    "embedding": d.embedder.is_some(), "embed_note": d.embed_note, "lang": am_domain::lang::current().code() }),
             )
             .ok();
             return;
@@ -320,19 +381,19 @@ fn handle(d: Arc<Daemon>, stream: Stream) {
             return;
         }
         _ => {
-            ipc::send_line(&mut send, &serde_json::json!({ "am": "error", "reason": "知らない制御" })).ok();
+            ipc::send_line(&mut send, &serde_json::json!({ "am": "error", "reason": pick!("知らない制御", "unknown control") })).ok();
             return;
         }
     }
     let mut hello: Hello = match serde_json::from_value(v) {
         Ok(h) => h,
         Err(e) => {
-            ipc::send_line(&mut send, &reply_err(&format!("helloを読めない: {e}"))).ok();
+            ipc::send_line(&mut send, &reply_err(&tr!("helloを読めない: {e}", "cannot read hello: {e}"))).ok();
             return;
         }
     };
     if hello.protocol != ipc::PROTOCOL {
-        ipc::send_line(&mut send, &reply_err(&format!("protocolが合わない: shim={} daemon={}", hello.protocol, ipc::PROTOCOL))).ok();
+        ipc::send_line(&mut send, &reply_err(&tr!("protocolが合わない: shim={} daemon={}", "protocol mismatch: shim={} daemon={}", hello.protocol, ipc::PROTOCOL))).ok();
         return;
     }
     if d.draining.load(Ordering::SeqCst) {
@@ -340,11 +401,15 @@ fn handle(d: Arc<Daemon>, stream: Stream) {
         return;
     }
     if hello.stamp > ipc::build_stamp() {
-        // shimの方が新しい：新しい呼出しを止め、処理中の書込を終えてから終了する。
-        d.log(&format!("newer shim build={} → drain", hello.build));
-        d.draining.store(true, Ordering::SeqCst);
-        ipc::send_line(&mut send, &reply_err("draining")).ok();
-        return;
+        if ipc::is_installed_exe(&d.layout, &hello.exe) {
+            // 配置済みのshimの方が新しい：新しい呼出しを止め、処理中の書込を終えてから終了する。
+            d.log(&format!("newer shim build={} → drain", hello.build));
+            d.draining.store(true, Ordering::SeqCst);
+            ipc::send_line(&mut send, &reply_err("draining")).ok();
+            return;
+        }
+        // 同じrootの開発のbuild（target/ など）は、本番のdaemonを入れ替えない。protocolが同じなのでそのまま受け付ける。
+        d.log(&format!("newer shim build={} exe={} is not installed → keep daemon", hello.build, hello.exe));
     }
     hello.workspace = match am_tools::workspace::refresh_binding(&d.layout, std::path::Path::new(&hello.cwd), &hello.workspace) {
         Ok(r) => r,
@@ -364,9 +429,7 @@ fn handle(d: Arc<Daemon>, stream: Stream) {
     let conn_id = format!("c{}", new_id(&hello.client));
     let mut session = Session::new(&conn_id, &hello.client, &ipc::build_id());
     session.cwd = Some(hello.cwd.clone());
-    if hello.workspace.source.starts_with("fallback(") {
-        session.workspace_notice = Some(am_tools::workspace::FALLBACK_NOTICE.into());
-    }
+    session.workspace_notice = am_tools::workspace::connection_notice(&hello.workspace);
     session.conversation = hello.conversation.clone();
     session.model = hello.model.clone();
     session.provider = hello.provider.clone();
@@ -409,6 +472,7 @@ fn handle(d: Arc<Daemon>, stream: Stream) {
         return;
     }
     let open = Counted::new(&d.connections);
+    let transport_workspace = ws.clone();
     let mut conn = Conn { ws, session };
     while let Ok(Some(line)) = ipc::read_line(&mut r) {
         if line.trim().is_empty() {
@@ -416,7 +480,7 @@ fn handle(d: Arc<Daemon>, stream: Stream) {
         }
         d.touch();
         let call = Counted::new(&d.in_call);
-        let out = conn.handle_line(&line);
+        let out = route_hook_call(&d, &mut conn, &transport_workspace, &line);
         drop(call);
         if let Some(o) = out {
             let mut s = o;
@@ -429,6 +493,31 @@ fn handle(d: Arc<Daemon>, stream: Stream) {
     drop(open);
     d.touch();
     d.log(&format!("conn {conn_id} closed"));
+}
+
+/// A global MCP process can serve several projects. Only the one-call native hook
+/// ticket selects another workspace; a missing/unknown ticket never guesses one.
+fn route_hook_call(d: &Daemon, conn: &mut Conn, transport: &Arc<Mutex<Workspace>>, line: &str) -> Option<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else { return conn.handle_line(line) };
+    if let Some(batch) = value.as_array() {
+        let replies: Vec<serde_json::Value> = batch.iter().filter_map(|v| route_hook_call(d, conn, transport, &v.to_string()))
+            .filter_map(|r| serde_json::from_str(&r).ok()).collect();
+        return (!replies.is_empty()).then(|| serde_json::Value::Array(replies).to_string());
+    }
+    if value["method"] == "tools/call" && value.get("id").is_some() {
+        let token = value["params"]["arguments"][am_tools::hooks::CONTEXT_KEY].as_str();
+        let target = token.and_then(|t| {
+            // Do not hold the registry mutex while taking a workspace mutex.
+            let workspaces: Vec<_> = d.workspaces.lock().ok()?.values().cloned().collect();
+            workspaces.into_iter().find(|ws| am_tools::hooks::has_context(&lock_ws(ws), t))
+        }).unwrap_or_else(|| transport.clone());
+        if !Arc::ptr_eq(&conn.ws, &target) {
+            conn.session.forget_context();
+            conn.session.workspace_notice = None;
+            conn.ws = target;
+        }
+    }
+    conn.handle_line(line)
 }
 
 /// 数を1つ増やし、抜けるときに必ず戻す（panicで抜けても drain が待ち続けないように）。
@@ -448,17 +537,26 @@ impl Drop for Counted<'_> {
 }
 
 fn reply_err(reason: &str) -> HelloReply {
-    HelloReply { am: "hello_err".into(), ok: false, build: ipc::build_id(), stamp: ipc::build_stamp(), conn_id: None, reason: Some(reason.into()), level: None }
+    HelloReply {
+        am: "hello_err".into(),
+        ok: false,
+        build: ipc::build_id(),
+        stamp: ipc::build_stamp(),
+        conn_id: None,
+        reason: Some(reason.into()),
+        level: None,
+    }
 }
 
-fn hook(d: &Daemon, v: &serde_json::Value) -> Result<String, String> {
+fn hook(d: &Daemon, v: &serde_json::Value) -> Result<(String, Option<String>), String> {
     let r: Resolved = serde_json::from_value(v.get("workspace").cloned().unwrap_or_default()).map_err(|e| e.to_string())?;
     let ev: am_tools::hooks::HookEvent = serde_json::from_value(v.get("event").cloned().unwrap_or_default()).map_err(|e| e.to_string())?;
     let ws = d.workspace(&r)?;
     let mut g = lock_ws(&ws);
     let note = am_tools::hooks::apply(&mut g, &ev, &ipc::build_id())?;
+    let context = am_tools::hooks::prepare_context(&mut g, &ev)?;
     d.log(&format!("hook {} slug={} {note}", ev.session_id, r.slug));
-    Ok(note)
+    Ok((note, context))
 }
 
 pub fn run() -> anyhow::Result<()> {
@@ -468,13 +566,13 @@ pub fn run() -> anyhow::Result<()> {
     // daemonは1つだけ。lockを取れなければ、別のdaemonが動いている。
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("daemon.lock"))?;
     if lock.try_lock().is_err() {
-        eprintln!("[antmemory] 別のdaemonが動いている");
+        eprintln!("{}", tr!("[antmemory] 別のdaemonが動いている", "[antmemory] another daemon is running"));
         return Ok(());
     }
     let log = std::fs::OpenOptions::new().create(true).append(true).open(ipc::daemon_log(&layout)).ok();
     let (embedder, embed_note) = match Embedder::load(&am_embed::model_dir(&layout.antmemory_root)) {
         Ok(e) => (Some(Arc::new(e)), None),
-        Err(e) => (None, Some(format!("embeddingのモデルを読めない: {e}"))),
+        Err(e) => (None, Some(tr!("embeddingのモデルを読めない: {e}", "cannot load the embedding model: {e}"))),
     };
     let (tx, rx) = mpsc::channel();
     let d = Arc::new(Daemon {
@@ -488,11 +586,25 @@ pub fn run() -> anyhow::Result<()> {
         last_active: Mutex::new(Instant::now()),
         draining: AtomicBool::new(false),
         log: Mutex::new(log),
+        facility: Arc::new(Mutex::new(vec![])),
     });
-    d.log(&format!("start pid={} build={} pipe={} embedding={}", std::process::id(), ipc::build_id(), ipc::pipe_name(&d.layout), d.embedder.is_some()));
+    d.log(&format!(
+        "start pid={} build={} pipe={} embedding={}",
+        std::process::id(),
+        ipc::build_id(),
+        ipc::pipe_name(&d.layout),
+        d.embedder.is_some()
+    ));
     {
         let d2 = d.clone();
         std::thread::spawn(move || embed_worker(d2, rx));
+    }
+    {
+        let d2 = d.clone();
+        std::thread::spawn(move || loop {
+            refresh_facility(&d2);
+            std::thread::sleep(FACILITY_EVERY);
+        });
     }
     {
         // 手入れ：起動の2分後と、その後6時間ごとに、開いているworkspaceのバックアップ・checkpoint、ログの回転。
@@ -521,8 +633,7 @@ pub fn run() -> anyhow::Result<()> {
             }
         });
     }
-    let name = ipc::pipe_name(&d.layout).to_ns_name::<GenericNamespaced>()?;
-    let listener = ListenerOptions::new().name(name).create_sync()?;
+    let listener = ipc::listen(&d.layout)?;
     std::fs::remove_file(dir.join("spawn.lock")).ok();
     for conn in listener.incoming() {
         match conn {

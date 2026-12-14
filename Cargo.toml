@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/am-domain", "crates/am-store", "crates/am-anchor", "crates/am-embed", "crates/am-tools", "crates/am-cli"]
 
 [workspace.package]
-version = "4.0.0"
+version = "6.0.0"
 edition = "2021"
 license = "MIT"
 
@@ -26,3 +26,11 @@ tempfile = "3.13.0"
 
 [workspace.lints.clippy]
 let_underscore_must_use = "deny"
+
+# 開発ビルドの肥大化を抑える（2026-11-10、target/debug が 6.5GB、うち pdb 3.1GB だった）。
+# 自分のcrateは行番号だけ残し（panicの位置は分かる）、依存crateのデバッグ情報は持たない。
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

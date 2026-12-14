@@ -36,7 +36,7 @@ fn write_log(log: &Log, value: serde_json::Value) {
         Err(p) => p.into_inner(),
     };
     if let Err(e) = writeln!(w, "{value}").and_then(|_| w.flush()) {
-        eprintln!("[antmemory record] 記録の書込に失敗: {e}");
+        eprintln!("{}", tr!("[antmemory record] 記録の書込に失敗: {e}", "[antmemory record] failed to write the record: {e}"));
     }
 }
 
@@ -63,13 +63,13 @@ fn pump<R: Read, W: Write>(from: R, mut to: W, log: Log, dir: &'static str) {
 }
 
 pub fn run(log_dir: &Path, command: &[String]) -> anyhow::Result<i32> {
-    let (program, args) = command.split_first().context("起動するコマンドが無い")?;
-    fs::create_dir_all(log_dir).with_context(|| format!("{} を作れない", log_dir.display()))?;
+    let (program, args) = command.split_first().context(pick!("起動するコマンドが無い", "no command to start"))?;
+    fs::create_dir_all(log_dir).with_context(|| tr!("{} を作れない", "cannot create {}", log_dir.display()))?;
     let client = std::env::var("ANT_MEMORY_CLIENT").unwrap_or_else(|_| "unknown".into());
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
     let path = log_dir.join(format!("{stamp}_{client}_{}.jsonl", std::process::id()));
     let file = OpenOptions::new().create_new(true).append(true).open(&path)
-        .with_context(|| format!("{} を作れない", path.display()))?;
+        .with_context(|| tr!("{} を作れない", "cannot create {}", path.display()))?;
     let log: Log = Arc::new(Mutex::new(BufWriter::new(file)));
 
     let mut child = Command::new(program)
@@ -78,7 +78,7 @@ pub fn run(log_dir: &Path, command: &[String]) -> anyhow::Result<i32> {
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
-        .with_context(|| format!("{program} を起動できない"))?;
+        .with_context(|| tr!("{program} を起動できない", "cannot start {program}"))?;
 
     write_log(&log, json!({
         "t": now(), "dir": "meta", "event": "start",
@@ -87,8 +87,8 @@ pub fn run(log_dir: &Path, command: &[String]) -> anyhow::Result<i32> {
         "program": program, "args": args,
     }));
 
-    let child_in = child.stdin.take().context("子プロセスのstdinが無い")?;
-    let child_out = child.stdout.take().context("子プロセスのstdoutが無い")?;
+    let child_in = child.stdin.take().context(pick!("子プロセスのstdinが無い", "the child process has no stdin"))?;
+    let child_out = child.stdout.take().context(pick!("子プロセスのstdoutが無い", "the child process has no stdout"))?;
 
     let log_in = log.clone();
     // stdinの読み手は、clientが閉じるまで戻らない。子が先に終わった場合はprocess::exitで終える。
@@ -96,10 +96,10 @@ pub fn run(log_dir: &Path, command: &[String]) -> anyhow::Result<i32> {
     let log_out = log.clone();
     let out_thread = thread::spawn(move || pump(child_out, std::io::stdout().lock(), log_out, "s2c"));
 
-    let status = child.wait().context("子プロセスを待てない")?;
+    let status = child.wait().context(pick!("子プロセスを待てない", "cannot wait for the child process"))?;
     // 子のstdoutを最後まで流してから終わる。
     if out_thread.join().is_err() {
-        eprintln!("[antmemory record] stdoutの中継threadが異常終了した");
+        eprintln!("{}", tr!("[antmemory record] stdoutの中継threadが異常終了した", "[antmemory record] the stdout relay thread failed"));
     }
     let code = status.code().unwrap_or(1);
     write_log(&log, json!({ "t": now(), "dir": "meta", "event": "exit", "code": code }));

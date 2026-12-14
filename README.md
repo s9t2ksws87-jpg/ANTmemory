@@ -1,56 +1,129 @@
-# ANTmemory 4
+# ANTmemory 6
 
-Local, auditable memory shared by Claude Code, Codex, Antigravity, Hermes and other MCP clients. **Release 4.0.0** replaces the JavaScript server with a Rust daemon and small stdio clients.
+A local **work room** shared by Claude Code, Codex, Antigravity, Hermes and other MCP clients. Each agent has its own memory and limits; ANTmemory keeps what the workspace itself does not show — what the user decided in words, the overall goal, who is working on what, notices, and notes someone left — so the next agent (or your own next conversation) can pick it up.
 
-[日本語](README.ja.md) · [Download](https://github.com/s9t2ksws87-jpg/ANTmemory/releases/latest) · [Upgrade from 2.x](docs/UPGRADING.md)
+**Release 6.0.0** turns the memory into a room: a board you see on entering, work cards, pinned notices, and twelve tools instead of nineteen. It can answer in **English or Japanese**, and one script sets up every client.
 
-ANT originally meant **Agent Nest Tool**: agents bring decisions, evidence and stopping points into a shared nest. Each resolved workspace has a separate SQLite database. Another agent can recall a record, inspect its origin, and return to the real file.
+[日本語](README.ja.md) · [Download](https://github.com/s9t2ksws87-jpg/ANTmemory/releases/latest) · [Upgrading](docs/UPGRADING.md) · [Changelog](CHANGELOG.md)
+
+ANT originally meant **Agent Nest Tool**: agents bring decisions, evidence and stopping points into a shared nest. Each workspace has its own SQLite database. Records keep their original text (Raw) and history; nothing is physically deleted.
 
 ## Windows x64 quick start
 
-1. Download ANTmemory-4.0.0-windows-x64.zip and verify it with SHA256SUMS.txt.
-2. Extract the whole ZIP into a writable folder. Keep runtime/, models/, stores/ and the notices together.
-3. Add the executable to your MCP client; replace this path with the extracted location:
+1. Download `ANTmemory-6.0.0-windows-x64.zip` and check it against `SHA256SUMS.txt`.
+2. Extract the whole ZIP into a writable folder, for example `C:/tools/ANTmemory`. Keep `runtime/`, `models/`, `stores/`, `scripts/` and the notices together.
+3. Set up your clients in one step (Python 3.9 or later; it only uses the standard library):
+
+```powershell
+cd C:/tools/ANTmemory
+python scripts/setup_clients.py --lang en           # preview: lists what would change, writes nothing
+python scripts/setup_clients.py --lang en --apply   # write
+```
+
+4. Restart the clients. On entering, an agent sees the room's board; the global instructions tell it to call `show_board()` and `search_context(...)` first and to leave a note with `write_context(...)` before its final reply.
+
+The script finds Claude Code, Codex, Antigravity and Hermes on this machine and, for each one, registers the MCP server `ant-memory`, writes the work-room section into the client's global instructions, and (Claude Code only) adds ANTmemory's hooks. It also writes the language to `runtime/settings.json`. It touches only the `ant-memory` entry, the work-room section and ANTmemory's own hooks, and keeps every changed file beside itself as `<name>.bak-antmemory-<time>`. Close the clients before applying: Claude Code rewrites `~/.claude.json` while it runs. Use `--only codex` (repeatable) for one client, `--no-hooks`, `--no-instructions` or `--no-mcp` to skip a part. No Python? Follow [Set up clients by hand](#set-up-clients-by-hand).
+
+The ZIP contains the executable, the ONNX Runtime CPU libraries, the Japanese search model (INT8 Ruri) and the English search model (all-MiniLM-L6-v2). Normal use needs no Node.js, npm, Rust, cloud service or first-run download. Components keep their own licenses.
+
+## Language
+
+ANTmemory answers in Japanese or English: headings, notices, tool descriptions, errors and `antmemory --help`. The text that agents and users write is never translated. The language also chooses the search model: Ruri (`models/ruri-v3-70m`) for Japanese, all-MiniLM-L6-v2 (`models/all-MiniLM-L6-v2`) for English.
+
+The setting is one file for the whole installation, `runtime/settings.json`:
 
 ```json
-{"mcpServers":{"ant-memory":{"command":"C:/tools/ANTmemory/runtime/bin/antmemory.exe","args":["serve"]}}}
+{"lang": "en"}
 ```
 
-The ZIP includes the executable, ONNX Runtime CPU libraries and a pinned INT8 Ruri model. Normal use needs no Node.js, npm, Rust compiler, cloud embedding service or first-run model download. Components retain their own licenses.
+All clients share one ANTmemory daemon, so they share its language. After changing it, run `./runtime/bin/antmemory.exe drain` and reconnect the clients; `antmemory status` shows the current `lang`. An `ANT_MEMORY_LANG` environment variable, if set, wins over the file (useful for tests). Without either, the language is Japanese. Switching the model makes the daemon compute the new model's vectors in the background; the old ones stay.
 
-Start the client from your project. If its working folder is elsewhere, put the intended project path on one UTF-8 line in that folder's .antmemory-workspace, or set ANT_MEMORY_WORKSPACE in that project's MCP configuration. Reconnect after changing routing. Unresolved clients use _shared and receive a short notice; this is a real shared fallback, not project isolation.
+## Set up clients by hand
 
-The optional Node entry points bin/ant-memory.mjs and server/native-server.mjs forward to the installed executable without npm dependencies. Historical public-2.x code is retained under legacy/v2/.
+Replace `C:/tools/ANTmemory` with your folder. Each client gets the same server with its own `ANT_MEMORY_CLIENT` name.
 
-## Everyday memory
+**Claude Code**: add to `mcpServers` in `~/.claude.json` (or run `claude mcp add-json ant-memory '<the JSON below>' --scope user`):
+
+```json
+"ant-memory": {"type": "stdio", "command": "C:/tools/ANTmemory/runtime/bin/antmemory.exe", "args": ["serve"], "env": {"ANT_MEMORY_CLIENT": "claude-code"}}
+```
+
+Optional hooks in `~/.claude/settings.json` let ANTmemory see conversation generations (so it can avoid resending what the conversation still holds) and the files an agent read or edited:
+
+```json
+"hooks": {
+  "SessionStart": [{"hooks": [{"type": "command", "command": "\"C:/tools/ANTmemory/runtime/bin/antmemory.exe\" hook"}]}],
+  "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "\"C:/tools/ANTmemory/runtime/bin/antmemory.exe\" hook"}]}],
+  "PostToolUse": [{"matcher": "Read|Edit|Write|MultiEdit|NotebookEdit", "hooks": [{"type": "command", "command": "\"C:/tools/ANTmemory/runtime/bin/antmemory.exe\" hook"}]}]
+}
+```
+
+**Codex**: `~/.codex/config.toml`
+
+```toml
+[mcp_servers.ant-memory]
+command = "C:/tools/ANTmemory/runtime/bin/antmemory.exe"
+args = ["serve"]
+env = { ANT_MEMORY_CLIENT = "codex" }
+```
+
+**Antigravity**: `mcpServers` in `~/.gemini/config/mcp_config.json` (older versions: `~/.gemini/antigravity/mcp_config.json`):
+
+```json
+"ant-memory": {"command": "C:/tools/ANTmemory/runtime/bin/antmemory.exe", "args": ["serve"], "env": {"ANT_MEMORY_CLIENT": "antigravity"}}
+```
+
+**Hermes**: `mcp_servers` in `config.yaml` in the Hermes folder (`HERMES_HOME`; on Windows usually `%LOCALAPPDATA%\hermes`, elsewhere `~/.hermes`):
+
+```yaml
+mcp_servers:
+  ant-memory:
+    command: "C:/tools/ANTmemory/runtime/bin/antmemory.exe"
+    args:
+    - serve
+    env:
+      ANT_MEMORY_CLIENT: hermes
+    enabled: true
+```
+
+**Global instructions**: copy [scripts/global_instructions.en.md](scripts/global_instructions.en.md) (Japanese: [scripts/global_instructions.md](scripts/global_instructions.md)) into the client's instructions file, replacing `{ROOT}` with your folder: Claude Code `~/.claude/CLAUDE.md`, Codex `~/.codex/AGENTS.md`, Antigravity `~/.gemini/GEMINI.md`, Hermes `SOUL.md` in the Hermes folder. The section starts at `## Work room (ant-memory)`; replace an older copy rather than adding a second one.
+
+**Language**: write `runtime/settings.json` as shown in [Language](#language).
+
+Start a client from your project. If its working folder is elsewhere, put the project path on one UTF-8 line in that folder's `.antmemory-workspace`, or set `ANT_MEMORY_WORKSPACE` in that project's MCP configuration, then reconnect. Unresolved clients use `_shared` and are told so once; that is a real shared fallback, not project isolation.
+
+## Everyday use
 
 ```text
-search_context(query="previous parser decision")
-read_context(id="the read reference returned by search")
-write_context(content="We chose B because… Remaining unknown: …")
+show_board()                                   # the room now: goals, work cards, notices, newest notes, who came by
+search_context(query="parser decision")        # excerpts of saved records; "latest" or "latest on parser" sorts by time
+read_context(id="the read reference from the search, as-is")
+write_context(content="We chose B because… Still unknown: … Next step: …")
+post_goal(title="Rewrite the parser", note="why and what")   # a work card others can see; close_goal(id) when done
 ```
 
-Only content is required to save. The title, client identity, workspace and recording-time Git information are automatic; tags and anchors are optional.
+Only `content` is needed to save. The title, client, workspace and the Git state at writing time are added automatically.
 
-- Default search: four Raw excerpts within about 1,000 estimated tokens. Read the full body or request a range.
-- Corrections, replacement, withdrawal and expiry preserve the original body and audit history. Physical deletion is not exposed.
-- A selected read learns recall words separately from usefulness; a later not_relevant verdict also reduces the association.
-- Work cards are short headings for unfinished work. show_goals(id) only inspects; enter=true selects work. Overall goals require a user quote verified against supported conversation evidence; unmatched evidence stays a proposal.
-- UNKNOWNs, hypotheses and observations are separate records. Memory records what was stored, not automatic truth about the world. Check lifecycle, dates and source evidence for important decisions.
+- **Board.** On entering, the board shows the overall goals (most recently active first), the posted work cards (who, since when, the last report, when the posting conversation last moved), notices, the newest notes and recent visitors. It is a copy of the records, not instructions: check it against the actual files.
+- **Cards.** A card says "someone is doing this". A posted card is not necessarily running now. Overall goals need the user's own words as `quote`, verified against the conversation log; otherwise they stay proposals.
+- **Notices.** `write_context(content, pin=true)` puts a short message on everyone's board for 7 days.
+- **Continuing.** Pass `parent_id` when a note continues or changes a record you read: the old record stays, and agents who read it are shown the newer one.
+- **History.** Corrections, withdrawals and expiry keep the original text and an audit trail.
+- **Files.** Search with a file path or name to find who changed it and why, newest first.
+- **Facility warnings.** If the board shows one, ANTmemory itself may be failing (a leftover process, a large `runtime/`, failing hooks). Tell the user. `antmemory status` and `antmemory doctor --all` show the same.
 
-| Purpose | Normal tools (19 total) |
+| Action | Tools (12) |
 | --- | --- |
-| Recall/save | search_context, write_context, read_context, list_context |
-| Preserve/revise | correct_context, supersede_context, retract_context, restore_context, change_importance, get_context_history, set_visibility |
-| Shared state | get_state, set_state, list_state |
-| Observation | observe_context, list_unknowns |
-| Goal cards | post_goal, close_goal, show_goals |
+| Look | `show_board`, `search_context`, `read_context` (`history=true`), `list_context` (`unknowns=true`, `candidates=true`) |
+| Put | `write_context` (`parent_id`, `kind`, `pin`), `correct_context`, `retract_context` (`restore=true`), `set_visibility` |
+| Post | `post_goal`, `close_goal`, `show_goals` |
+| Shared values | `shared_state` (no arguments: list; `key`: read; `key` and `value`: write; `expected_value`: compare-and-set) |
 
-[Operating guide](docs/MEMORY_USAGE.md). Inventories have totals and continuation. Automatic reuse of sent bodies requires observable C2 compaction generations; C0/C1 get compact replies but are not assumed to remember them after compaction.
+The 4.x names (`observe_context`, `supersede_context`, `restore_context`, `get_context_history`, `list_unknowns`, `get_state`, `set_state`, `list_state`, `change_importance`) are no longer listed but still answer. More in the [operating guide](docs/MEMORY_USAGE.md).
 
 ## Viewer and maintenance
 
-Run viewer/start-viewer.bat, or:
+Run `viewer/start-viewer.bat`, or:
 
 ```powershell
 ./runtime/bin/antmemory.exe viewer
@@ -58,11 +131,11 @@ Run viewer/start-viewer.bat, or:
 ./runtime/bin/antmemory.exe doctor --all
 ```
 
-The IDE-style Viewer is read-only at http://127.0.0.1:3737; --port 3738 chooses another port. Human viewing does not train search or change agent work. The daemon periodically checks integrity, checkpoints WAL, rotates logs and makes daily backups retained for 14 days. [Architecture](docs/ARCHITECTURE.md).
+The IDE-style Viewer is read-only at http://127.0.0.1:3737; `--port 3738` chooses another port. Human viewing does not train search or change agent work. The daemon checks integrity, checkpoints WAL, rotates logs and makes daily backups (kept 14 days) every 6 hours. [Architecture](docs/ARCHITECTURE.md).
 
 ## Build from source
 
-Use a current stable Rust toolchain. The binary package targets Windows x64. Linux CI checks the core/BM25 path, not Windows runtime libraries.
+Use a current stable Rust toolchain. The binary package targets Windows x64. Linux CI checks the core and BM25 path, not the Windows runtime libraries.
 
 ```powershell
 cargo test --workspace --release --locked
@@ -73,12 +146,13 @@ New-Item -ItemType Directory -Force stores, runtime | Out-Null
 $env:ANT_MEMORY_ROOT = (Get-Location).Path
 ./target/release/antmemory.exe install
 python scripts/smoke_mcp.py
+python scripts/smoke_mcp.py --lang en
 ```
 
-The asset fetcher verifies pinned SHA-256 values in assets.lock.json. Without a supported model/runtime, search explicitly falls back to BM25. Public-2.x migration checks require Node.js 24+: python scripts/smoke_mcp.py --migration. Windows packaging: python scripts/collect_licenses.py, then python scripts/build_release.py. [Validation](docs/RELEASE_VALIDATION.md) states the actual test scope.
+The asset fetcher verifies the pinned SHA-256 values in `assets.lock.json`. Without a supported model and runtime, search says so and falls back to BM25. The public-2.x migration check needs Node.js 24+: `python scripts/smoke_mcp.py --migration`. Windows packaging: `python scripts/collect_licenses.py`, then `python scripts/build_release.py`. [Validation](docs/RELEASE_VALIDATION.md) states what was actually tested.
 
 ## Upgrade and license
 
-**Existing 2.x users must follow [UPGRADING.md](docs/UPGRADING.md).** V4 uses stores/<workspace>/v4.db and does not silently overwrite store.db. Rehearsal snapshots and verifies converted data. Stop old writers and retain backups before the final switch.
+**From 4.x:** the store format is unchanged (`stores/<workspace>/v4.db`); 6.0.0 opens 4.0.0 stores in place. Extract the new ZIP, carry over `stores/` and `runtime/workspaces.json`, and run the setup script. **From 2.x:** follow [UPGRADING.md](docs/UPGRADING.md); stores need an explicit, verified migration.
 
-User databases, registries, conversation logs, models and build/test output are excluded from Git. The binary ZIP includes no user memory. ANTmemory-owned code/docs are MIT licensed; [third-party notices](THIRD_PARTY_NOTICES.md) retain upstream attribution and model/runtime/dependency notices. [Security policy](SECURITY.md).
+User databases, registries, conversation logs, models and build/test output are excluded from Git. The binary ZIP contains no user memory. ANTmemory-owned code and documents are MIT licensed; [third-party notices](THIRD_PARTY_NOTICES.md) keep upstream attribution and the model, runtime and dependency notices. [Security policy](SECURITY.md).

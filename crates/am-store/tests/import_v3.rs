@@ -116,6 +116,7 @@ fn observation_for_unknown_anchor_fails_without_partial_write() {
             ord: 0,
             observed_at: "t".into(),
             status: AnchorStatus::Missing { reason: "x".into() },
+            comparison: None,
         }]),
     );
     assert!(err.is_err());

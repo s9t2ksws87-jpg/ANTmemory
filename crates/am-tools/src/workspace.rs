@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 
 use sha1::Digest as _;
 
+#[path = "workspace_process.rs"]
+mod process;
+
 const MARKERS: &[&str] = &[".git", "CLAUDE.md", "AGENTS.md", "GEMINI.md", ".agents", ".claude", "package.json", "pyproject.toml", "Cargo.toml", "go.mod"];
 const ENV_HINTS: &[&str] =
     &["VSCODE_WORKSPACE_FOLDER", "WORKSPACE_FOLDER", "WORKSPACE_ROOT", "PROJECT_ROOT", "ANTIGRAVITY_WORKSPACE", "GEMINI_WORKSPACE", "INIT_CWD", "PWD"];
@@ -24,7 +27,80 @@ pub struct Resolved {
 }
 
 pub const WORKSPACE_LINK: &str = ".antmemory-workspace";
-pub const FALLBACK_NOTICE: &str = "接続先: _shared（作業先未特定）。.antmemory-workspace で参照先を指定できます。";
+/// 作業先を特定できなかった時の注意（言語で切り替えるので関数。V6）。
+#[allow(non_snake_case)]
+pub fn FALLBACK_NOTICE() -> &'static str {
+    pick!(
+        "接続先: _shared（作業先未特定）。.antmemory-workspace で参照先を指定できます。",
+        "Connected to: _shared (workspace not identified). A .antmemory-workspace file can name the target."
+    )
+}
+
+/// 接続の最初の応答で一度だけ知らせる、接続先の注意。
+/// - 作業先を特定できず `_shared` に落ちたとき
+/// - `.antmemory-workspace` の参照で、この作業フォルダ以外の記憶へつないだとき。
+///   参照ファイルは誰でも置ける（cloneしたrepoに含まれていることもある）ので、別の仕事部屋へつないだことを必ず見える形にする。
+pub fn connection_notice(r: &Resolved) -> Option<String> {
+    let source = r.source.strip_prefix("antigravity:add-dir:").unwrap_or(&r.source);
+    if source.starts_with("fallback(") {
+        return Some(FALLBACK_NOTICE().into());
+    }
+    let link = source.strip_prefix("binding:")?;
+    let target = r.root.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "?".into());
+    Some(tr!("接続先: {}（.antmemory-workspace）\n参照: {link} → {target}。意図しない参照なら、そのファイルを削除してつなぎ直す。", "Connected to: {} (.antmemory-workspace)\nLink: {link} → {target}. If this link is unintended, delete that file and reconnect.", r.slug))
+}
+
+/// 表示用の注意だけを予算内へ縮める。参照元/先の長いパスで、実際の検索やRawの枠を奪わない。
+/// 通常は接続先と参照の種類だけ。明示的なverboseで、収まるときだけ完全な参照元/先も出す。
+pub fn bounded_notice(notice: &str, budget: usize, verbose: bool) -> String {
+    use crate::render::estimate_tokens;
+    if verbose && estimate_tokens(notice) <= budget {
+        return notice.to_string();
+    }
+    let summary = notice.lines().next().unwrap_or(notice);
+    if estimate_tokens(summary) <= budget {
+        return summary.to_string();
+    }
+    if let Some(slug) = summary.strip_prefix(pick!("接続先: ", "Connected to: ")).and_then(|s| s.strip_suffix(pick!("（.antmemory-workspace）", " (.antmemory-workspace)"))) {
+        return fit_notice_middle(slug, budget, |value| tr!("接続先: {value}（.antmemory-workspace）", "Connected to: {value} (.antmemory-workspace)"));
+    }
+    if notice == FALLBACK_NOTICE() {
+        let compact = pick!("接続先: _shared（未特定）", "Connected to: _shared (not identified)");
+        if estimate_tokens(compact) <= budget {
+            return compact.into();
+        }
+    }
+    fit_notice_middle(summary, budget, |value| value.to_string())
+}
+
+fn fit_notice_middle(value: &str, budget: usize, wrap: impl Fn(&str) -> String) -> String {
+    use crate::render::estimate_tokens;
+    let chars: Vec<char> = value.chars().collect();
+    let make = |keep: usize| {
+        let tail = keep.min(8);
+        let head = keep - tail;
+        wrap(&format!("{}…{}", chars[..head].iter().collect::<String>(), chars[chars.len() - tail..].iter().collect::<String>()))
+    };
+    // suffixの衝突回避hashを優先して残す。Unicodeの途中で切らない。
+    if estimate_tokens(&make(0)) <= budget {
+        let mut lo = 0;
+        let mut hi = chars.len().saturating_sub(1);
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if estimate_tokens(&make(mid)) <= budget { lo = mid; } else { hi = mid - 1; }
+        }
+        return make(lo);
+    }
+    // 通常の公開toolの最小予算ではここへ来ないが、表示helper自体も上限を超えない。
+    let mut out = String::new();
+    for c in wrap(value).chars() {
+        let mut trial = out.clone();
+        trial.push(c);
+        if estimate_tokens(&trial) > budget { break; }
+        out = trial;
+    }
+    out
+}
 
 /// 明示されたローカル参照だけを読む。他repoや親のユーザーフォルダの設定を推測で流用しない。
 pub fn local_binding(layout: &Layout, cwd: &Path) -> Result<Option<Resolved>, String> {
@@ -34,19 +110,19 @@ pub fn local_binding(layout: &Layout, cwd: &Path) -> Result<Option<Resolved>, St
         }
         let link = dir.join(WORKSPACE_LINK);
         if link.exists() {
-            let text = std::fs::read_to_string(&link).map_err(|e| format!("{} を読めません: {e}", link.display()))?;
+            let text = std::fs::read_to_string(&link).map_err(|e| tr!("{} を読めません: {e}", "Cannot read {}: {e}", link.display()))?;
             let value = text.trim().trim_start_matches('\u{feff}').trim();
             if value.is_empty() || value.lines().count() != 1 {
-                return Err(format!("{} に参照先フォルダを1行で指定してください", link.display()));
+                return Err(tr!("{} に参照先フォルダを1行で指定してください", "Put the target folder on one line in {}", link.display()));
             }
             let target = Path::new(value);
             let target = if target.is_absolute() { target.to_path_buf() } else { dir.join(target) };
-            let target = std::fs::canonicalize(&target).map_err(|e| format!("{} の参照先 {} を開けません: {e}", link.display(), target.display()))?;
+            let target = std::fs::canonicalize(&target).map_err(|e| tr!("{} の参照先 {} を開けません: {e}", "Cannot open the target {1} of {0}: {e}", link.display(), target.display()))?;
             let target = plain_canonical_path(&target);
             if !target.is_dir() || deny_roots(layout).contains(&norm(&target)) {
-                return Err(format!("{} の参照先は作業フォルダを指定してください", link.display()));
+                return Err(tr!("{} の参照先は作業フォルダを指定してください", "The target of {} must be a work folder", link.display()));
             }
-            return Ok(Some(Resolved { slug: slug_for(layout, &target), root: Some(target), source: format!("binding:{}", link.display()) }));
+            return Ok(Some(Resolved { slug: slug_for(layout, &target)?, root: Some(target), source: format!("binding:{}", link.display()) }));
         }
         if MARKERS.iter().any(|m| dir.join(m).exists()) {
             break;
@@ -65,17 +141,28 @@ fn plain_canonical_path(path: &Path) -> PathBuf {
 
 /// 古いshimのfallback接続も、daemon側で新しいローカル参照を読み直せる。
 pub fn refresh_binding(layout: &Layout, cwd: &Path, resolved: &Resolved) -> Result<Resolved, String> {
-    if !resolved.source.starts_with("env:ANT_MEMORY_WORKSPACE(") {
-        return Ok(local_binding(layout, cwd)?.unwrap_or_else(|| {
-            if resolved.source.starts_with("binding:") {
-                try_candidate(layout, &cwd.display().to_string(), "cwd")
-                    .unwrap_or_else(|| Resolved { slug: "_shared".into(), root: None, source: format!("fallback(cwd={})", cwd.display()) })
-            } else {
-                resolved.clone()
-            }
-        }));
+    if resolved.source.starts_with("env:ANT_MEMORY_WORKSPACE(") {
+        return Ok(resolved.clone());
     }
-    Ok(resolved.clone())
+    // 親のadd-dirで選んだ部屋を、shimが継承したIDE起動cwdで上書きしない。
+    if let Some(source) = resolved.source.strip_prefix("antigravity:add-dir:") {
+        let candidate = source.strip_prefix("binding:").and_then(|link| Path::new(link).parent()).or(resolved.root.as_deref());
+        if let Some(candidate) = candidate {
+            let plain = Resolved { source: source.to_string(), ..resolved.clone() };
+            let mut refreshed = refresh_binding(layout, candidate, &plain)?;
+            refreshed.source = format!("antigravity:add-dir:{}", refreshed.source);
+            return Ok(refreshed);
+        }
+        return Ok(resolved.clone());
+    }
+    if let Some(bound) = local_binding(layout, cwd)? {
+        return Ok(bound);
+    }
+    if !resolved.source.starts_with("binding:") {
+        return Ok(resolved.clone());
+    }
+    Ok(try_candidate(layout, &cwd.display().to_string(), "cwd")?
+        .unwrap_or_else(|| Resolved { slug: "_shared".into(), root: None, source: format!("fallback(cwd={})", cwd.display()) }))
 }
 
 pub struct Layout {
@@ -145,11 +232,36 @@ fn short_hash(p: &Path) -> String {
     hex::encode(sha1::Sha1::digest(norm(p).as_bytes()))[..8].to_string()
 }
 
+/// registry（slug → 絶対パス）を読む。ファイルが無いのは初回なので空として扱う。
+///
+/// 読めない・JSONとして解釈できないときは空として扱わず、理由を返す。空として扱うと、次の登録で
+/// 既存の対応が全て上書きされ、同じ名前の別フォルダが他のworkspaceのDBへ入る（1つのworkspaceに1つのDB、が崩れる）。
+/// 手で編集したときに付きやすい先頭のBOMだけは読み飛ばす。
+pub fn read_registry(layout: &Layout) -> Result<BTreeMap<String, String>, String> {
+    let path = layout.registry();
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(registry_error(&path, &e.to_string())),
+    };
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| registry_error(&path, &e.to_string()))
+}
+
+fn registry_error(path: &Path, why: &str) -> String {
+    tr!(
+        "REGISTRY_UNREADABLE: {} を読めない（{why}）。別のworkspaceのDBへつながないよう、直すまで作業先を決めない。\
+         JSON（{{\"slug\": \"絶対パス\"}}）を直すか、ANT_MEMORY_WORKSPACE に名前を指定する", "REGISTRY_UNREADABLE: cannot read {} ({why}). No workspace is chosen until it is fixed, so as not to connect to another workspace's DB. \
+         Fix the JSON ({{\"slug\": \"absolute path\"}}) or set a name in ANT_MEMORY_WORKSPACE",
+        path.display()
+    )
+}
+
 /// registryの対応（slug → 絶対パス）を引く。無ければ作って記録する（v3と同じファイル）。
 ///
 /// 読む→空いているslugを選ぶ→書く、の全体をプロセス間でlockする。lockが無いと、同じ名前の別フォルダが
 /// 同時に初めてつながったとき、どちらも古い対応を読んで同じslugを選び、別のworkspaceが同じDBへ入る（独立レビュー I1）。
-pub fn slug_for(layout: &Layout, abs: &Path) -> String {
+/// registryを読めないときは書かずに理由を返す（read_registry）。
+pub fn slug_for(layout: &Layout, abs: &Path) -> Result<String, String> {
     let reg_path = layout.registry();
     if let Some(dir) = reg_path.parent() {
         std::fs::create_dir_all(dir).ok();
@@ -159,19 +271,19 @@ pub fn slug_for(layout: &Layout, abs: &Path) -> String {
         Ok(f) => match f.lock() {
             Ok(()) => Some(f),
             Err(e) => {
-                eprintln!("[antmemory] registryのlockを取れない（lockなしで続ける）: {e}");
+                eprintln!("{}", tr!("[antmemory] registryのlockを取れない（lockなしで続ける）: {e}", "[antmemory] cannot lock the registry (going on without a lock): {e}"));
                 None
             }
         },
         Err(e) => {
-            eprintln!("[antmemory] registryのlockファイルを開けない（lockなしで続ける）: {e}");
+            eprintln!("{}", tr!("[antmemory] registryのlockファイルを開けない（lockなしで続ける）: {e}", "[antmemory] cannot open the registry lock file (going on without a lock): {e}"));
             None
         }
     };
-    let mut reg: BTreeMap<String, String> = std::fs::read_to_string(&reg_path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let mut reg = read_registry(layout)?;
     for (slug, recorded) in &reg {
         if norm(Path::new(recorded)) == norm(abs) {
-            return slug.clone();
+            return Ok(slug.clone());
         }
     }
     let base = sanitize(&abs.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
@@ -179,21 +291,22 @@ pub fn slug_for(layout: &Layout, abs: &Path) -> String {
     reg.insert(slug.clone(), abs.display().to_string());
     if let Some(dir) = reg_path.parent() {
         if let Err(e) = std::fs::create_dir_all(dir) {
-            eprintln!("[antmemory] registryのディレクトリを作れない: {e}");
+            eprintln!("{}", tr!("[antmemory] registryのディレクトリを作れない: {e}", "[antmemory] cannot create the registry directory: {e}"));
         }
     }
-    if let Ok(text) = serde_json::to_string_pretty(&reg) {
-        // 記録に失敗しても、slugは決まっているので動作は続ける（v3と同じ）。理由は出す。
-        // 別のshimが同時に書いても壊れないよう、一時ファイルに書いてから置き換える。
-        let tmp = reg_path.with_extension(format!("json.{}.tmp", std::process::id()));
-        if let Err(e) = std::fs::write(&tmp, text + "\n").and_then(|_| std::fs::rename(&tmp, &reg_path)) {
-            eprintln!("[antmemory] registryに書けない: {e}");
-        }
+    // 記録できなかった対応は、次に同じ名前の別フォルダが来たとき同じslugを選ばせる。
+    // 1つのworkspaceに1つのDBを保てないので、記録できなければ接続しない。
+    // 別のshimが同時に書いても壊れないよう、一時ファイルに書いてから置き換える。
+    let text = serde_json::to_string_pretty(&reg).map_err(|e| e.to_string())?;
+    let tmp = reg_path.with_extension(format!("json.{}.tmp", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, text + "\n").and_then(|_| std::fs::rename(&tmp, &reg_path)) {
+        std::fs::remove_file(&tmp).ok();
+        return Err(tr!("REGISTRY_UNWRITABLE: {} に新しい対応（{slug} → {}）を記録できない: {e}", "REGISTRY_UNWRITABLE: cannot record the new mapping ({slug} → {1}) in {0}: {e}", reg_path.display(), abs.display()));
     }
     if let Some(f) = _guard {
         f.unlock().ok();
     }
-    slug
+    Ok(slug)
 }
 
 /// 2つのrootが同じフォルダか（大文字小文字・区切り・末尾の区切りを無視）。
@@ -201,30 +314,37 @@ pub fn same_root(a: &Path, b: &Path) -> bool {
     norm(a) == norm(b)
 }
 
-pub fn lookup_root(layout: &Layout, slug: &str) -> Option<PathBuf> {
-    let reg: BTreeMap<String, String> = std::fs::read_to_string(layout.registry()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    reg.get(slug).map(PathBuf::from)
+pub fn lookup_root(layout: &Layout, slug: &str) -> Result<Option<PathBuf>, String> {
+    Ok(read_registry(layout)?.get(slug).map(PathBuf::from))
 }
 
-fn try_candidate(layout: &Layout, dir: &str, label: &str) -> Option<Resolved> {
+/// storeのフォルダ名として安全なslugか（パス区切り・ドライブ指定・`.`/`..` を含まない）。
+/// shim・hookから届いたslugをそのまま `stores/<slug>` に使う前に確かめる。
+pub fn valid_slug(slug: &str) -> bool {
+    !slug.is_empty() && slug != "." && slug != ".." && !slug.contains(['/', '\\', ':']) && !slug.chars().any(|c| (c as u32) < 0x20)
+}
+
+fn try_candidate(layout: &Layout, dir: &str, label: &str) -> Result<Option<Resolved>, String> {
     let d = dir.trim();
     if d.is_empty() {
-        return None;
+        return Ok(None);
     }
     let p = Path::new(d);
     if !p.exists() {
-        return None;
+        return Ok(None);
     }
-    let (root, marker) = find_root(p)?;
+    if let Some(bound) = local_binding(layout, p)? {
+        return Ok(Some(bound));
+    }
+    let Some((root, marker)) = find_root(p) else { return Ok(None) };
     if deny_roots(layout).contains(&norm(&root)) {
-        return None;
+        return Ok(None);
     }
-    Some(Resolved { slug: slug_for(layout, &root), root: Some(root), source: format!("{label}:{marker}") })
+    Ok(Some(Resolved { slug: slug_for(layout, &root)?, root: Some(root), source: format!("{label}:{marker}") }))
 }
 
 /// Antigravity IDE：開いているウィンドウのフォルダを workspaceStorage から探す（v3と同じ規則）。
 fn antigravity_workspace() -> Option<(PathBuf, String)> {
-    std::env::var_os("ANTIGRAVITY_EDITOR_APP_ROOT")?;
     let mut bases = vec![];
     if let Some(cache) = std::env::var_os("VSCODE_CODE_CACHE_PATH") {
         if let Some(prod) = Path::new(&cache).parent().and_then(|p| p.parent()) {
@@ -234,7 +354,7 @@ fn antigravity_workspace() -> Option<(PathBuf, String)> {
     if let Some(app) = std::env::var_os("APPDATA") {
         bases.push(Path::new(&app).join("Antigravity IDE/User/workspaceStorage"));
     }
-    let mut cands: Vec<(PathBuf, String, std::time::SystemTime)> = vec![];
+    let mut cands: Vec<(PathBuf, String)> = vec![];
     for b in bases {
         let Ok(rd) = std::fs::read_dir(&b) else { continue };
         for e in rd.flatten() {
@@ -250,12 +370,7 @@ fn antigravity_workspace() -> Option<(PathBuf, String)> {
             if !dir.exists() {
                 continue;
             }
-            let mtime = [e.path(), e.path().join("state.vscdb")]
-                .iter()
-                .filter_map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
-                .max()
-                .unwrap_or(std::time::UNIX_EPOCH);
-            cands.push((dir, folder, mtime));
+            cands.push((dir, folder));
         }
     }
     if cands.is_empty() {
@@ -265,7 +380,7 @@ fn antigravity_workspace() -> Option<(PathBuf, String)> {
         if let Some((id, how)) = antigravity_workspace_id() {
             let fid = id.to_lowercase();
             let re = regex::Regex::new("[^A-Za-z0-9]+").expect("regex");
-            for (dir, folder, _) in &cands {
+            for (dir, folder) in &cands {
                 let h = hex::encode(sha2::Sha256::digest(folder.as_bytes()));
                 let slug = re.replace_all(folder, "_").to_lowercase();
                 if h == fid || slug == fid {
@@ -274,8 +389,10 @@ fn antigravity_workspace() -> Option<(PathBuf, String)> {
             }
         }
     }
-    let best = cands.into_iter().max_by_key(|c| c.2)?;
-    Some((best.0, "recent".into()))
+    // 更新時刻だけでは、どのウィンドウから接続したかは分からない。
+    let first = &cands[0].0;
+    if cands.iter().any(|c| !same_root(first, &c.0)) { return None; }
+    Some((first.clone(), "single-workspace".into()))
 }
 
 fn antigravity_workspace_id() -> Option<(String, String)> {
@@ -302,7 +419,7 @@ fn antigravity_workspace_id() -> Option<(String, String)> {
         return Some((c.clone(), "workspace_id".into()));
     }
     if lsp.len() == 1 {
-        return Some((lsp.into_iter().next()?, "workspace_id(単一ウィンドウ)".into()));
+        return Some((lsp.into_iter().next()?, pick!("workspace_id(単一ウィンドウ)", "workspace_id(single window)").into()));
     }
     None
 }
@@ -333,7 +450,7 @@ pub fn infer_client(env: &dyn Fn(&str) -> Option<String>, names: &[String]) -> S
     if env("CLAUDECODE").is_some() || env("CLAUDE_CODE_SESSION_ID").is_some() || env("CLAUDE_PROJECT_DIR").is_some() {
         return "claude-code".into();
     }
-    if env("ANTIGRAVITY_EDITOR_APP_ROOT").is_some() || env("ANTIGRAVITY_AGENTAPI_EXE").is_some() {
+    if env("ANTIGRAVITY_EDITOR_APP_ROOT").is_some() || env("ANTIGRAVITY_AGENTAPI_EXE").is_some() || env("ANTIGRAVITY_VSCODE_HOST").is_some() {
         return "antigravity".into();
     }
     if names.iter().any(|n| n.to_uppercase().starts_with("CODEX_")) {
@@ -346,34 +463,79 @@ pub fn resolve(layout: &Layout, cwd: &Path, env: &dyn Fn(&str) -> Option<String>
     if let Some(v) = env("ANT_MEMORY_WORKSPACE").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
         let p = Path::new(&v);
         if p.is_absolute() {
-            return Ok(Resolved { slug: slug_for(layout, p), root: Some(p.to_path_buf()), source: "env:ANT_MEMORY_WORKSPACE(path)".into() });
+            return Ok(Resolved { slug: slug_for(layout, p)?, root: Some(p.to_path_buf()), source: "env:ANT_MEMORY_WORKSPACE(path)".into() });
         }
         return Ok(Resolved { slug: sanitize(&v), root: None, source: "env:ANT_MEMORY_WORKSPACE(name)".into() });
     }
+    let antigravity = infer_client(env, &[]) == "antigravity";
     if let Some(r) = local_binding(layout, cwd)? {
         return Ok(r);
     }
-    if let Some(r) = try_candidate(layout, &cwd.display().to_string(), "cwd") {
+    if let Some(r) = try_candidate(layout, &cwd.display().to_string(), "cwd")? {
         return Ok(r);
     }
     for k in ENV_HINTS {
         if let Some(v) = env(k) {
-            if let Some(r) = try_candidate(layout, &v, &format!("env:{k}")) {
+            if let Some(r) = try_candidate(layout, &v, &format!("env:{k}"))? {
                 return Ok(r);
             }
         }
     }
-    if let Some((dir, how)) = antigravity_workspace() {
-        if let Some(r) = try_candidate(layout, &dir.display().to_string(), &format!("antigravity:{how}")) {
+    if let Some((dir, how)) = antigravity.then(antigravity_workspace).flatten() {
+        if let Some(r) = try_candidate(layout, &dir.display().to_string(), &format!("antigravity:{how}"))? {
             return Ok(r);
         }
     }
     Ok(Resolved { slug: "_shared".into(), root: None, source: format!("fallback(cwd={})", cwd.display()) })
 }
 
+/// serveのcwdはIDEの起動フォルダの場合がある。hookの明示cwdにはこの推測を適用しない。
+pub fn resolve_for_serve(layout: &Layout, cwd: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<Resolved, String> {
+    if env("ANT_MEMORY_WORKSPACE").is_some_and(|v| !v.trim().is_empty()) { return resolve(layout, cwd, env); }
+    if matches!(infer_client(env, &[]).as_str(), "antigravity" | "unknown") {
+        if let Some(r) = resolve_add_dirs(layout, &process::parent_add_dirs())? { return Ok(r); }
+    }
+    resolve(layout, cwd, env)
+}
+
+fn resolve_add_dirs(layout: &Layout, dirs: &[String]) -> Result<Option<Resolved>, String> {
+    let mut found: Option<Resolved> = None;
+    for dir in dirs {
+        let Some(mut r) = try_candidate(layout, dir, "antigravity:add-dir")? else {
+            return Err(tr!("agy --add-dir の作業先を特定できません: {dir}。ANT_MEMORY_WORKSPACE で指定してください", "Cannot identify the workspace of agy --add-dir: {dir}. Set ANT_MEMORY_WORKSPACE"));
+        };
+        if r.source.starts_with("binding:") { r.source = format!("antigravity:add-dir:{}", r.source); }
+        if found.as_ref().is_some_and(|old| old.root.as_ref().zip(r.root.as_ref()).is_none_or(|(a,b)| !same_root(a,b))) {
+            return Err(pick!("agy --add-dir が複数の仕事部屋を指しています。ANT_MEMORY_WORKSPACE で指定してください", "agy --add-dir points at several work rooms. Set ANT_MEMORY_WORKSPACE").into());
+        }
+        found = Some(r);
+    }
+    Ok(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_directories_follow_bindings_and_never_pick_a_different_room() {
+        let d = tempfile::tempdir().unwrap();
+        let layout = Layout { antmemory_root: d.path().join("deploy") };
+        let project = d.path().join("project");
+        let scratch = d.path().join("scratch");
+        let other = d.path().join("other");
+        for p in [&project, &scratch, &other] { std::fs::create_dir_all(p).unwrap(); }
+        for p in [&project, &other] { std::fs::write(p.join("Cargo.toml"), "").unwrap(); }
+        std::fs::write(scratch.join(WORKSPACE_LINK), project.display().to_string()).unwrap();
+        let dirs = [project.display().to_string(), scratch.display().to_string()];
+        assert_eq!(resolve_add_dirs(&layout, &dirs).unwrap().unwrap().slug, "project");
+        let bound = resolve_add_dirs(&layout, &dirs).unwrap().unwrap();
+        assert_eq!(refresh_binding(&layout, &other, &bound).unwrap().slug, "project");
+        assert!(connection_notice(&bound).unwrap().contains(WORKSPACE_LINK));
+        assert!(resolve_add_dirs(&layout, &[dirs[0].clone(), other.display().to_string()]).is_err());
+        assert!(resolve_add_dirs(&layout, &[d.path().join("missing").display().to_string()]).is_err());
+        assert_eq!(infer_client(&|k| (k == "ANTIGRAVITY_VSCODE_HOST").then(|| "1".into()), &[]), "antigravity");
+    }
 
     #[test]
     fn sanitize_like_v3() {
@@ -397,6 +559,9 @@ mod tests {
         std::fs::write(scratch.join(WORKSPACE_LINK), "../actual-project\n").unwrap();
         let bound = resolve(&layout, &child, &|_| None).unwrap();
         assert_eq!(bound.slug, "actual-project");
+        // 参照でつないだことは、最初の応答で必ず見える（参照ファイルは他人のrepoにも含まれ得る）。
+        let notice = connection_notice(&bound).unwrap();
+        assert!(notice.contains("接続先: actual-project") && notice.contains(WORKSPACE_LINK), "{notice}");
         // Windows CI may expose TEMP through an 8.3 alias; bindings return its canonical path.
         let canonical_target = plain_canonical_path(&std::fs::canonicalize(&target).unwrap());
         assert!(same_root(bound.root.as_ref().unwrap(), &canonical_target));
@@ -405,7 +570,10 @@ mod tests {
         let own_repo = child.join("independent");
         std::fs::create_dir_all(&own_repo).unwrap();
         std::fs::write(own_repo.join("Cargo.toml"), "").unwrap();
-        assert_eq!(resolve(&layout, &own_repo, &|_| None).unwrap().slug, "independent");
+        let own = resolve(&layout, &own_repo, &|_| None).unwrap();
+        assert_eq!(own.slug, "independent");
+        assert!(connection_notice(&own).is_none(), "自分のフォルダへの通常の接続には注意を出さない");
+        assert!(connection_notice(&explicit).is_none(), "明示した ANT_MEMORY_WORKSPACE にも出さない");
         std::fs::write(scratch.join(WORKSPACE_LINK), "../missing-project").unwrap();
         assert!(resolve(&layout, &child, &|_| None).unwrap_err().contains("参照先"));
     }
@@ -419,6 +587,8 @@ mod tests {
         std::fs::create_dir_all(&target).unwrap();
         std::fs::create_dir_all(&scratch).unwrap();
         let old = Resolved { slug: "_shared".into(), root: None, source: "fallback(cwd=scratch)".into() };
+        // TEMPの親（例: F:\ の .agents）に目印がある環境でも、参照を外せば通常のcwd解決へ戻る。
+        let without_link = try_candidate(&layout, &scratch.display().to_string(), "cwd").unwrap().unwrap_or_else(|| old.clone());
         assert_eq!(refresh_binding(&layout, &scratch, &old).unwrap().slug, "_shared");
         std::fs::write(scratch.join(WORKSPACE_LINK), target.display().to_string()).unwrap();
         let bound = refresh_binding(&layout, &scratch, &old).unwrap();
@@ -428,7 +598,7 @@ mod tests {
         let explicit = Resolved { source: "env:ANT_MEMORY_WORKSPACE(name)".into(), ..old.clone() };
         assert_eq!(refresh_binding(&layout, &scratch, &explicit).unwrap(), explicit);
         std::fs::remove_file(scratch.join(WORKSPACE_LINK)).unwrap();
-        assert_eq!(refresh_binding(&layout, &scratch, &bound).unwrap().slug, "_shared");
+        assert_eq!(refresh_binding(&layout, &scratch, &bound).unwrap().slug, without_link.slug);
     }
 
     #[test]
@@ -476,7 +646,7 @@ mod race_tests {
                 .iter()
                 .map(|p| {
                     let root = root.clone();
-                    sc.spawn(move || slug_for(&Layout { antmemory_root: root }, p))
+                    sc.spawn(move || slug_for(&Layout { antmemory_root: root }, p).unwrap())
                 })
                 .collect();
             hs.into_iter().map(|h| h.join().unwrap()).collect()
@@ -485,5 +655,41 @@ mod race_tests {
         assert_eq!(distinct.len(), 8, "{slugs:?}");
         let reg: BTreeMap<String, String> = serde_json::from_str(&std::fs::read_to_string(root.join("runtime/workspaces.json")).unwrap()).unwrap();
         assert_eq!(reg.len(), 8, "{reg:?}");
+    }
+
+    /// registryを読めないとき、空として上書きしない。上書きすると同じ名前の別フォルダが他のDBへ入る。
+    #[test]
+    fn unreadable_registry_is_never_overwritten() {
+        let d = tempfile::tempdir().unwrap();
+        let layout = Layout { antmemory_root: d.path().join("deploy") };
+        std::fs::create_dir_all(layout.antmemory_root.join("runtime")).unwrap();
+        let a = d.path().join("a").join("proj");
+        let b = d.path().join("b").join("proj");
+        let other = d.path().join("other");
+        for p in [&a, &b, &other] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        assert_eq!(slug_for(&layout, &a).unwrap(), "proj");
+        let b_slug = slug_for(&layout, &b).unwrap();
+        assert_ne!(b_slug, "proj");
+
+        // 手で保存したときに付くBOMは読み飛ばし、既存の対応を保つ。
+        let reg_path = layout.registry();
+        let text = std::fs::read_to_string(&reg_path).unwrap();
+        std::fs::write(&reg_path, format!("\u{feff}{text}")).unwrap();
+        assert_eq!(slug_for(&layout, &b).unwrap(), b_slug);
+
+        // JSONとして壊れていれば、登録も参照もせず理由を返す。ファイルはそのまま残る。
+        let broken = format!("{},", text.trim_end());
+        std::fs::write(&reg_path, &broken).unwrap();
+        assert!(slug_for(&layout, &other).unwrap_err().starts_with("REGISTRY_UNREADABLE"));
+        assert!(lookup_root(&layout, "proj").is_err());
+        std::fs::write(b.join("AGENTS.md"), "").unwrap();
+        assert!(resolve(&layout, &b, &|_| None).unwrap_err().starts_with("REGISTRY_UNREADABLE"));
+        assert_eq!(std::fs::read_to_string(&reg_path).unwrap(), broken);
+
+        // 名前の明示は registry を使わないので、壊れていても使える。
+        let named = resolve(&layout, &b, &|k| (k == "ANT_MEMORY_WORKSPACE").then(|| "chosen".into())).unwrap();
+        assert_eq!(named.slug, "chosen");
     }
 }

@@ -1,6 +1,6 @@
 //! v3のstoreに保存されたvectorと、v4で計算したvectorを比べる。
 //! 使い方: compare_v3 <ANTmemory root> <store.db> [件数]
-use am_embed::{dot, from_blob, prepare_text, Embedder};
+use am_embed::{dot, from_blob, prepare_legacy_text, Embedder};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -20,7 +20,7 @@ fn main() {
     let t1 = std::time::Instant::now();
     for (id, topic, tags, content, blob) in &rows {
         let tags: Vec<String> = serde_json_lite(tags);
-        let v4 = e.embed(&prepare_text(topic, &tags, content)).unwrap();
+        let v4 = e.embed(&prepare_legacy_text(topic, &tags, content)).unwrap();
         let v3 = from_blob(blob);
         let s = dot(&v3, &v4);
         if s < 0.999 {

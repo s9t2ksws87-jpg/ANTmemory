@@ -1,17 +1,22 @@
-"""Hermetic normal-MCP, Viewer and public-2.x migration checks (Python stdlib only)."""
+"""Hermetic normal-MCP, Viewer, language, upgrade and public-2.x migration checks (Python stdlib only)."""
 from pathlib import Path
-import argparse, hashlib, json, os, queue, re, socket, sqlite3, subprocess, threading, time, urllib.error, urllib.request, uuid
+import argparse, hashlib, json, os, queue, re, socket, sqlite3, subprocess, threading, time, tomllib, urllib.error, urllib.request, uuid
 
 REPO = Path(__file__).resolve().parents[1]
+VERSION = tomllib.loads((REPO/'Cargo.toml').read_text(encoding='utf-8'))['workspace']['package']['version']
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--exe', type=Path)
 parser.add_argument('--release-root', type=Path, help='extracted ZIP; verifies native root/model discovery without ANT_MEMORY_* settings')
 parser.add_argument('--semantic', action='store_true', help='require real local embedding inference')
 parser.add_argument('--migration', action='store_true', help='exercise the archived public-2.x implementation; requires Node 24+')
 parser.add_argument('--compat', action='store_true', help='check both Node compatibility entry points in --release-root')
+parser.add_argument('--lang', choices=['ja', 'en'], default='ja', help='write runtime/settings.json with this language first')
+parser.add_argument('--upgrade-from', type=Path, help='an older antmemory executable (4.x): it writes first, then this build must read its store')
 args = parser.parse_args()
 if args.compat and not args.release_root:
     parser.error('--compat requires --release-root')
+if args.upgrade_from and args.release_root:
+    parser.error('--upgrade-from runs on the source layout; omit --release-root')
 target = Path(os.environ.get('CARGO_TARGET_DIR', str(REPO/'target')))
 EXE = (args.exe or target/'release'/('antmemory.exe' if os.name=='nt' else 'antmemory')).resolve()
 RUN = REPO/'runtime'/('smoke-'+uuid.uuid4().hex[:8])
@@ -20,6 +25,10 @@ LAYOUT = args.release_root.resolve() if args.release_root else RUN/'deployment'
 if args.release_root and not EXE.is_relative_to(LAYOUT):
     parser.error('--exe must point inside --release-root')
 for name in ('runtime','stores'): (LAYOUT/name).mkdir(parents=True,exist_ok=True)
+SETTINGS = LAYOUT/'runtime'/'settings.json'
+SETTINGS_BEFORE = SETTINGS.read_bytes() if SETTINGS.exists() else None
+SETTINGS.write_text(json.dumps({'lang':args.lang})+'\n',encoding='utf-8')
+EN = args.lang=='en'
 PROJECT = RUN/'project'; PROJECT.mkdir()
 (PROJECT/'Cargo.toml').write_text('# workspace marker\n',encoding='utf-8')
 (PROJECT/'fixture.md').write_text('Public fixture evidence.\n',encoding='utf-8')
@@ -27,6 +36,11 @@ ENV = {k:v for k,v in os.environ.items() if not k.upper().startswith(('ANT_MEMOR
 if not args.release_root: ENV['ANT_MEMORY_ROOT']=str(LAYOUT)
 FLAGS = subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0
 CHECKS, CALLS, CLIENTS = [], [], []
+CJK = re.compile('[　-ヿ㐀-鿿＀-￯]')
+TOOLS = {'show_board','search_context','read_context','list_context','write_context','correct_context','retract_context',
+         'set_visibility','post_goal','close_goal','show_goals','shared_state'}
+
+def L(ja, en): return en if EN else ja
 
 def check(name, ok):
     CHECKS.append({'name':name,'pass':bool(ok)})
@@ -34,12 +48,19 @@ def check(name, ok):
     assert ok,name
 
 def estimate(t):
-    cjk=sum(0x3000<=ord(c)<=0x30ff or 0x3400<=ord(c)<=0x4dbf or 0x4e00<=ord(c)<=0x9fff or 0xf900<=ord(c)<=0xfaff for c in t)
-    return cjk+(len(t.encode('utf-16-le'))//2-cjk+3)//4
+    """Same estimate as the server (render::estimate_tokens): ASCII 2.8 characters per token, other UTF-16 units 1.16 tokens."""
+    units=len(t.encode('utf-16-le'))//2; ascii_=sum(1 for c in t if ord(c)<128)
+    return ((units-ascii_)*1160+ascii_*357+999)//1000
 
-def command(argv, env=ENV):
-    p=subprocess.run([str(a) for a in argv],cwd=PROJECT,env=env,creationflags=FLAGS,capture_output=True,text=True,encoding='utf-8',timeout=60)
-    (RUN/(f'command-{len(CALLS)}.txt')).write_text(p.stdout+p.stderr,encoding='utf-8')
+def project_db():
+    # A reused --release-root already holds earlier runs' rooms; this run's room is the registry entry for PROJECT.
+    registry=json.loads((LAYOUT/'runtime'/'workspaces.json').read_text(encoding='utf-8'))
+    names=[name for name,path in registry.items() if Path(path).resolve()==PROJECT.resolve()]
+    return LAYOUT/'stores'/(names[0] if names else PROJECT.name)/'v4.db'
+
+def command(argv, env=ENV, cwd=None):
+    p=subprocess.run([str(a) for a in argv],cwd=cwd or PROJECT,env=env,creationflags=FLAGS,capture_output=True,text=True,encoding='utf-8',timeout=60)
+    (RUN/(f'command-{len(CALLS)}-{uuid.uuid4().hex[:4]}.txt')).write_text(p.stdout+p.stderr,encoding='utf-8')
     assert p.returncode==0,p.stdout+p.stderr
     return p.stdout
 
@@ -81,19 +102,45 @@ class MCP:
 
 def mid(t): return re.search(r'id=`([^`]+)`',t)[1]
 def ref(t): return re.search(r'\*\*read:\*\* `([^`]+)`',t)[1]
-def goal(t): return re.search(r'札を掲げた: (g\d+)',t)[1]
+def goal(t): return re.search(L(r'札を掲げた: (g\d+)',r'Posted card: (g\d+)'),t)[1]
 
 try:
+    old_raw=old_goal=None
+    if args.upgrade_from:
+        # An older release writes first; this build must then read the same store without a manual migration.
+        old_exe=args.upgrade_from.resolve()
+        o=MCP('older',[old_exe,'serve'])
+        old_version=o.init['serverInfo']['version']
+        # Record bodies are never translated, so the English run keeps this one ASCII to check only ANTmemory's own text.
+        old_raw=L('Written by the older release: 旧版の原文🧠 upgradeprobe','Written by the older release: raw kept upgradeprobe')
+        o.tool('write_context',content=old_raw,anchors=['fixture.md'])
+        old_goal=re.search(r'(g\d+)',o.tool('post_goal',title='Card from the older release',parent='none'))[1]
+        o.tool('set_state',key='work.upgrade',value={'from':old_version})
+        o.close()
+        command([old_exe,'drain'])
+        time.sleep(1)
     a=MCP('first')
-    check('MCP version is 4.0.0',a.init['serverInfo']['version']=='4.0.0')
-    tools=a.rpc('tools/list',{})['tools'];check('19 normal tools',len(tools)==19)
+    check(f'MCP version is {VERSION}',a.init['serverInfo']['version']==VERSION)
+    tools=a.rpc('tools/list',{})['tools'];check('12 normal tools',{t['name'] for t in tools}==TOOLS)
+    instructions=a.init.get('instructions','')
+    check('entry instructions name the room tools','show_board' in instructions and 'write_context' in instructions)
+    if EN:
+        check('English: instructions and tool descriptions have no Japanese',not CJK.search(instructions+json.dumps(tools,ensure_ascii=False)))
+    board=a.tool('show_board')
+    check('board answers in the selected language',bool(board) and (not EN or not CJK.search(board)))
+    if old_raw:
+        found_old=a.tool('search_context',query='upgradeprobe',search_mode='bm25')
+        check('upgrade: record written by the older release is found',old_raw.split(':')[0] in found_old)
+        check('upgrade: its Raw is unchanged',a.tool('read_context',id=ref(found_old)).endswith(old_raw))
+        check('upgrade: its card is still posted',old_goal in a.tool('show_goals',id=old_goal))
+        check('upgrade: its shared state is readable',json.loads(a.tool('shared_state',key='work.upgrade'))=={'from':old_version})
     raw='Release memory: 原文🧠はそのまま。value=1\nUnknown: real-world usefulness is not established by a smoke test.'
     original=mid(a.tool('write_context',content=raw,anchors=['fixture.md']))
     found=a.tool('search_context',query='Release memory quartzmemory',search_mode='bm25')
-    check('bounded search reaches saved memory',original in found and estimate(found)<=1000)
+    check('bounded search reaches saved memory',original in found and estimate(found)<=1400)
     selected=ref(found)
     check('complete Raw',a.tool('read_context',id=selected).endswith(raw))
-    check('partial Raw', '部分Raw' in a.tool('read_context',id=selected,start=0,length=30))
+    check('partial Raw',L('部分Raw','partial Raw') in a.tool('read_context',id=selected,start=0,length=30))
     a.close()
     b=MCP('reconnected')
     b.tool('read_context',id=selected)
@@ -106,35 +153,47 @@ try:
     check('new Raw readable',b.tool('read_context',id=updated).endswith(updated_raw))
     b.tool('retract_context',id=updated,reason='fixture withdrawal')
     check('retraction retains Raw',b.tool('read_context',id=updated).endswith(updated_raw))
-    b.tool('restore_context',id=updated,reason='fixture restoration')
-    b.tool('set_state',key='work.smoke',value={'phase':'test','n':1})
-    b.tool('set_state',key='work.smoke',expected_value={'n':1,'phase':'test'},value={'phase':'verified'})
-    check('state CAS and exact read',json.loads(b.tool('get_state',key='work.smoke'))=={'phase':'verified'})
+    b.tool('retract_context',id=updated,reason='fixture restoration',restore=True)
+    history=b.tool('read_context',id=updated,history=True)
+    check('history keeps withdrawal, restoration and the corrected original','[retracted]' in history and '[restored]' in history and original in history)
+    b.tool('shared_state',key='work.smoke',value={'phase':'test','n':1})
+    b.tool('shared_state',key='work.smoke',expected_value={'n':1,'phase':'test'},value={'phase':'verified'})
+    check('state CAS and exact read',json.loads(b.tool('shared_state',key='work.smoke'))=={'phase':'verified'})
+    check('an older tool name still answers',json.loads(b.tool('get_state',key='work.smoke'))=={'phase':'verified'})
     unknown=mid(b.tool('write_context',kind='unknown',content='Fixture unresolved issue'))
-    check('UNKNOWN listed',unknown in b.tool('list_unknowns'))
+    check('UNKNOWN listed',unknown in b.tool('list_context',unknowns=True))
     b.tool('write_context',kind='observation',parent_id=unknown,resolves_unknown=True,content='Fixture issue observed and resolved')
-    check('resolved UNKNOWN leaves default list',unknown not in b.tool('list_unknowns'))
+    check('resolved UNKNOWN leaves default list',unknown not in b.tool('list_context',unknowns=True))
     previous=goal(b.tool('post_goal',title='Completed other work',parent='none'));b.tool('close_goal',id=previous)
     current=goal(b.tool('post_goal',title='Current work',parent='none'))
     trace=b.tool('show_goals',id=previous,trace=True,token_budget=300)
     check('goal trace budget',estimate(trace)<=300)
-    check('viewing other work does not switch focus',current in b.tool('show_goals') and '焦点' in b.tool('show_goals'))
+    goals=b.tool('show_goals')
+    check('viewing other work does not switch focus',current in goals and L('焦点','focus') in goals)
     report=mid(b.tool('write_context',content='Current work report'))
-    db=LAYOUT/'stores'/PROJECT.name/'v4.db'
+    db=project_db()
     with sqlite3.connect(db) as c:linked=c.execute('SELECT goal_id FROM goal_links WHERE memory_id=?',[report]).fetchone()
     check('report remains linked to current work',linked==(current,))
     b.tool('close_goal',id=current)
-    inventory=b.tool('list_context');check('inventory is bounded and counted',estimate(inventory)<=1200 and '件中' in inventory)
+    inventory=b.tool('list_context');check('inventory is bounded and counted',estimate(inventory)<=1700 and L('件中',' of ') in inventory)
     if args.semantic:
-        status=json.loads(command([EXE,'status']));check('embedding runtime loaded',status.get('embedding') is True)
-        semantic=b.tool('search_context',query='記録した決定を思い出す',search_mode='semantic',verbose=True,token_budget=2000)
+        status=json.loads(command([EXE,'status']))
+        check('embedding runtime loaded',status.get('embedding') is True)
+        check(f'daemon language is {args.lang}',status.get('lang')==args.lang)
+        semantic=b.tool('search_context',query=L('記録した決定を思い出す','remember the recorded decision'),search_mode='semantic',verbose=True,token_budget=2000)
         check('real semantic inference','semantic=ok' in semantic)
+        expected_model=L('cl-nagoya/ruri-v3-70m','Xenova/all-MiniLM-L6-v2')
+        for _ in range(200):
+            with sqlite3.connect(db) as c:models={r[0].split(':')[0] for r in c.execute('SELECT DISTINCT model_id FROM embeddings')}
+            if expected_model in models:break
+            time.sleep(.1)
+        check(f'records are embedded with {expected_model}',expected_model in models)
     b.close()
     if args.compat:
         for label, path in (('bin-bridge','bin/ant-memory.mjs'),('server-bridge','server/native-server.mjs')):
             bridge=MCP(label,['node',LAYOUT/path])
-            check(label+' reports native version',bridge.init['serverInfo']['version']=='4.0.0')
-            check(label+' exposes 19 native tools',len(bridge.rpc('tools/list',{})['tools'])==19)
+            check(label+' reports native version',bridge.init['serverInfo']['version']==VERSION)
+            check(label+' exposes 12 native tools',len(bridge.rpc('tools/list',{})['tools'])==12)
             bridge.close()
     # The Viewer gets a separate OS-selected port and never opens a browser.
     with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
@@ -171,8 +230,14 @@ try:
         check('public 2.x lifecycle preserved',withdrawn=='retracted')
         check('public 2.x state preserved',json.loads(state)=={'phase':'preserved','count':2})
         check('public 2.x extra tables retained',extra==1)
-    (RUN/'result.json').write_text(json.dumps({'checks':CHECKS,'calls':CALLS,'exe_sha256':hashlib.sha256(EXE.read_bytes()).hexdigest()},ensure_ascii=False,indent=2),encoding='utf-8')
+    doctor=command([EXE,'doctor','--all'])
+    check('doctor reads every store',PROJECT.name in doctor)
+    (RUN/'result.json').write_text(json.dumps({'version':VERSION,'lang':args.lang,'checks':CHECKS,'calls':CALLS,'exe_sha256':hashlib.sha256(EXE.read_bytes()).hexdigest()},ensure_ascii=False,indent=2),encoding='utf-8')
     print(f'PASS {len(CHECKS)} checks; evidence: {RUN}',flush=True)
 finally:
     for client in CLIENTS:client.close()
     subprocess.run([str(EXE),'drain'],cwd=PROJECT,env=ENV,creationflags=FLAGS,capture_output=True,timeout=30)
+    if args.release_root:
+        # Leave an extracted release as it was: its language stays the user's choice.
+        if SETTINGS_BEFORE is None:SETTINGS.unlink(missing_ok=True)
+        else:SETTINGS.write_bytes(SETTINGS_BEFORE)

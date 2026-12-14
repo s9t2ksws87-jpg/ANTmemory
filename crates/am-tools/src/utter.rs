@@ -4,6 +4,7 @@
 //! 会話ログを書き換えられる手元のプロセス（shellを持つAgentを含む）は防がない。
 //! 持つのは、引用した範囲と会話ログへの取手だけ。発言の全文は写さない。
 
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -11,8 +12,9 @@ use am_domain::Utterance;
 use sha2::Digest;
 use unicode_normalization::UnicodeNormalization;
 
-/// 照合する引用の最短の長さ（字）。短すぎる引用は、どの発言にも偶然含まれ得る。
-pub const MIN_QUOTE_CHARS: usize = 4;
+/// 照合する引用の最短の長さ（字、正規化後）。短すぎる引用は、どの発言にも偶然含まれ得る
+/// （「お願いし」のような4字は、ほぼ全ての発言に含まれ、全体目標の根拠として意味を持たない）。
+pub const MIN_QUOTE_CHARS: usize = 8;
 const MAX_FILES: usize = 60;
 const MAX_AGE_DAYS: u64 = 45;
 
@@ -26,6 +28,41 @@ pub struct Target<'a> {
 pub enum Outcome {
     Found(Utterance),
     NotFound { searched: Vec<String>, why: String },
+}
+
+/// 全体目標の終了に必要な、不変の照合条件。Raw本文は持たない。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClosingCheck {
+    pub goal_id: String,
+    pub posted_at: String,
+    pub posted_with: Vec<(String, i64)>,
+}
+
+impl ClosingCheck {
+    pub fn check(&self, u: &Utterance) -> Result<(), String> {
+        if self.posted_with.iter().any(|(file, line)| *file == u.file && *line == u.line_no) {
+            return Err(pick!("引用した発言は、この全体目標を掲げたときの発言と同じ", "The quoted words are the same as those used to post this overall goal").into());
+        }
+        let after = match u.said_at.as_deref().and_then(|at| said_after(at, &self.posted_at)) {
+            Some(after) => after,
+            None => match self.posted_with.iter().find(|(file, _)| *file == u.file) {
+                Some((_, line)) => u.line_no > *line,
+                None => {
+                    return Err(pick!("引用した発言が、この全体目標を掲げた後のものか確かめられない（発言の時刻が無く、掲げたときと別の会話ログ）", "Cannot confirm the quoted words came after this overall goal was posted (no timestamp, and a different conversation log from the posting)").into());
+                }
+            },
+        };
+        if !after {
+            return Err(tr!("引用した発言は、この全体目標を掲げる前のもの（掲げた時刻 {}）", "The quoted words are from before this overall goal was posted (posted at {})", self.posted_at));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn said_after(said_at: &str, posted_at: &str) -> Option<bool> {
+    let said = chrono::DateTime::parse_from_rfc3339(said_at).ok()?;
+    let posted = chrono::DateTime::parse_from_rfc3339(posted_at).ok()?;
+    Some(said > posted)
 }
 
 /// 比べる前の正規化：NFKC、空白をまとめる。
@@ -157,12 +194,22 @@ fn codex_line(v: &serde_json::Value, session: &str) -> Option<Line> {
     Some(Line { session: session.to_string(), text: user_part(&text), at: v.get("timestamp").and_then(|s| s.as_str()).map(String::from) })
 }
 
-fn scan(file: &Path, client: &str, want: &str, root: Option<&str>) -> Option<Utterance> {
-    let text = std::fs::read_to_string(file).ok()?;
+/// 1つの会話ログで、引用と条件の両方を満たす最も新しいユーザー発言を探す。
+/// 本文は1行ずつ読み、候補として保持するのはRawへの取手だけ。
+fn scan_matching(file: &Path, client: &str, want: &str, root: Option<&str>, accept: &mut dyn FnMut(&Utterance) -> bool) -> Option<Utterance> {
+    let input = BufReader::new(std::fs::File::open(file).ok()?);
+    let mut latest = None;
     let mut codex_session = String::new();
     let mut codex_workspace_verified = false;
-    for (i, raw) in text.lines().enumerate() {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+    for (i, raw) in input.lines().enumerate() {
+        // 1行の不正なUTF-8は、その行だけを飛ばす（行番号は数え続ける）。読取りの失敗はそこで打ち切り、
+        // それまでに見つけた発言は捨てない（不正な1行で会話全体の照合を失わない）。
+        let raw = match raw {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
+            Err(_) => break,
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
             continue;
         };
         let line = if client == "codex" {
@@ -189,7 +236,7 @@ fn scan(file: &Path, client: &str, want: &str, root: Option<&str>) -> Option<Utt
         if norm(&line.text).contains(want) {
             let line_sha256 = hex::encode(sha2::Sha256::digest(raw.as_bytes()));
             let id = format!("u{}", &hex::encode(sha2::Sha256::digest(format!("{}:{}:{}", file.display(), i + 1, want).as_bytes()))[..10]);
-            return Some(Utterance {
+            let candidate = Utterance {
                 id,
                 client: client.into(),
                 session: line.session,
@@ -198,10 +245,13 @@ fn scan(file: &Path, client: &str, want: &str, root: Option<&str>) -> Option<Utt
                 line_sha256,
                 quoted_span: want.to_string(),
                 said_at: line.at,
-            });
+            };
+            if accept(&candidate) {
+                latest = Some(candidate);
+            }
         }
     }
-    None
+    latest
 }
 
 /// Antigravityの保存protobufのlength-delimitedフィールドだけを取り出す。
@@ -287,44 +337,67 @@ fn antigravity_user_text(payload: &[u8]) -> Option<String> {
 
 pub const ANTIGRAVITY_USER_STEP: i64 = 14;
 
-fn scan_antigravity(file: &Path, want: &str, root: Option<&str>) -> Option<Utterance> {
+fn scan_antigravity_matching(file: &Path, want: &str, root: Option<&str>, accept: &mut dyn FnMut(&Utterance) -> bool) -> Option<Utterance> {
     let db = rusqlite::Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
     antigravity_workspace(&db, root?)?;
     let mut st = db.prepare("SELECT idx, step_type, step_payload FROM steps ORDER BY idx").ok()?;
-    let rows: Vec<(i64, i64, Option<Vec<u8>>)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok()?.filter_map(|r| r.ok()).collect();
+    let mut rows = st.query([]).ok()?;
     let session = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    for (idx, ty, payload) in rows {
+    let mut latest = None;
+    // 型の合わない行（NULLのstep_typeなど）は、その行だけを飛ばす。読取りの失敗はそこで打ち切り、
+    // それまでに見つけた発言は捨てない。
+    while let Ok(Some(row)) = rows.next() {
+        let (Ok(idx), Ok(ty), Ok(payload)) = (row.get::<_, i64>(0), row.get::<_, i64>(1), row.get::<_, Option<Vec<u8>>>(2)) else {
+            continue;
+        };
         let Some(b) = payload.filter(|_| ty == ANTIGRAVITY_USER_STEP) else {
             continue;
         };
         if antigravity_user_text(&b).is_some_and(|text| norm(&text).contains(want)) {
             let id = format!("u{}", &hex::encode(sha2::Sha256::digest(format!("{}:{idx}:{want}", file.display()).as_bytes()))[..10]);
-            return Some(Utterance {
+            let candidate = Utterance {
                 id,
                 client: "antigravity".into(),
-                session,
+                session: session.clone(),
                 file: file.display().to_string(),
                 line_no: idx,
                 line_sha256: hex::encode(sha2::Sha256::digest(&b)),
                 quoted_span: want.to_string(),
                 said_at: None,
-            });
+            };
+            if accept(&candidate) {
+                latest = Some(candidate);
+            }
         }
     }
-    None
+    latest
 }
 
 /// 照合する。呼んだclientの会話（分かればその会話を最初）→ 同じclientの最近の会話 → 他のclient。
 pub fn verify(t: &Target, quote: &str) -> Outcome {
+    verify_matching(t, quote, |_| Ok(()))
+}
+
+/// 引用と呼出し固有の条件を満たす発言を探す。不適格な一致で探索を止めない。
+/// ファイル数の上限は通常の照合と同じで、全候補やRaw本文を集めて保持しない。
+pub fn verify_matching(t: &Target, quote: &str, mut accept: impl FnMut(&Utterance) -> Result<(), String>) -> Outcome {
     let want = norm(quote);
     if want.chars().count() < MIN_QUOTE_CHARS {
-        return Outcome::NotFound { searched: vec![], why: format!("引用が短すぎる（{MIN_QUOTE_CHARS}字以上）") };
+        return Outcome::NotFound { searched: vec![], why: tr!("引用が短すぎる（{MIN_QUOTE_CHARS}字以上）", "The quote is too short ({MIN_QUOTE_CHARS}+ characters)") };
     }
     let Some(home) = home() else {
-        return Outcome::NotFound { searched: vec![], why: "ホームディレクトリが分からない".into() };
+        return Outcome::NotFound { searched: vec![], why: pick!("ホームディレクトリが分からない", "home directory unknown").into() };
     };
     let root = t.workspace_root.map(|p| p.display().to_string()).or_else(|| t.cwd.map(String::from));
     let mut searched = vec![];
+    let mut rejected = None;
+    let mut eligible = |u: &Utterance| match accept(u) {
+        Ok(()) => true,
+        Err(why) => {
+            rejected.get_or_insert(why);
+            false
+        }
+    };
     let order: Vec<&str> = match t.client {
         "codex" => vec!["codex", "claude-code", "antigravity"],
         "claude-code" => vec!["claude-code", "codex", "antigravity"],
@@ -373,13 +446,27 @@ pub fn verify(t: &Target, quote: &str) -> Outcome {
         files.dedup_by(|a, b| a.1 == b.1);
         for (_, f) in files.into_iter().take(MAX_FILES) {
             searched.push(f.display().to_string());
-            let found = if client == "antigravity" { scan_antigravity(&f, &want, root.as_deref()) } else { scan(&f, client, &want, root.as_deref()) };
+            let found = if client == "antigravity" {
+                scan_antigravity_matching(&f, &want, root.as_deref(), &mut eligible)
+            } else {
+                scan_matching(&f, client, &want, root.as_deref(), &mut eligible)
+            };
             if let Some(u) = found {
                 return Outcome::Found(u);
             }
         }
     }
-    Outcome::NotFound { searched, why: "この引用を含むユーザー発言が会話ログに見つからない".into() }
+    Outcome::NotFound { searched, why: rejected.unwrap_or_else(|| pick!("この引用を含むユーザー発言が会話ログに見つからない", "No user message containing this quote was found in the conversation logs").into()) }
+}
+
+#[cfg(test)]
+fn scan(file: &Path, client: &str, want: &str, root: Option<&str>) -> Option<Utterance> {
+    scan_matching(file, client, want, root, &mut |_| true)
+}
+
+#[cfg(test)]
+fn scan_antigravity(file: &Path, want: &str, root: Option<&str>) -> Option<Utterance> {
+    scan_antigravity_matching(file, want, root, &mut |_| true)
 }
 
 #[cfg(test)]
@@ -467,5 +554,82 @@ mod tests {
         assert_eq!(u.line_no, 1);
         assert!(scan(&f, "claude-code", &norm("全部消して"), Some("F:\\w")).is_none());
         assert!(scan(&f, "claude-code", &norm("こんにゃく"), Some("F:\\other")).is_none());
+    }
+
+    #[test]
+    fn ineligible_tail_does_not_hide_an_earlier_eligible_match() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("s.jsonl");
+        let quote = "この全体目標を完了にしてください";
+        let line = |at: &str| serde_json::json!({"type":"user","sessionId":"S1","cwd":"F:/work","timestamp":at,"message":{"role":"user","content":quote}}).to_string();
+        std::fs::write(&file, [line("2026-10-25T11:00:00Z"), line("2026-10-25T09:00:00Z")].join("\n")).unwrap();
+        let check = ClosingCheck { goal_id: "g1".into(), posted_at: "2026-10-25T10:00:00Z".into(), posted_with: vec![] };
+        let found = scan_matching(&file, "claude-code", quote, Some("F:/work"), &mut |u| check.check(u).is_ok()).unwrap();
+        assert_eq!(found.line_no, 1);
+        assert_eq!(found.said_at.as_deref(), Some("2026-10-25T11:00:00Z"));
+        assert!(scan_matching(&file, "claude-code", quote, Some("F:/other"), &mut |_| true).is_none());
+    }
+
+    #[test]
+    fn closing_without_time_requires_the_posting_log_and_a_later_line() {
+        let check = ClosingCheck { goal_id: "g1".into(), posted_at: "2026-10-25T10:00:00Z".into(), posted_with: vec![("original.jsonl".into(), 4)] };
+        let mut u = Utterance { id: "u1".into(), client: "claude-code".into(), session: "s".into(), file: "other.jsonl".into(), line_no: 8, line_sha256: "hash".into(), quoted_span: "完了にしてください".into(), said_at: None };
+        assert!(check.check(&u).unwrap_err().contains("別の会話ログ"));
+        u.file = "original.jsonl".into();
+        u.line_no = 4;
+        assert!(check.check(&u).unwrap_err().contains("掲げたときの発言と同じ"));
+        u.line_no = 3;
+        assert!(check.check(&u).unwrap_err().contains("掲げる前"));
+        u.line_no = 5;
+        assert!(check.check(&u).is_ok());
+    }
+
+    #[test]
+    fn malformed_rows_and_lines_do_not_hide_valid_utterances() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("conv.db");
+        let db = rusqlite::Connection::open(&f).unwrap();
+        db.execute_batch("CREATE TABLE steps(idx INTEGER,step_type INTEGER,step_payload BLOB); CREATE TABLE trajectory_metadata_blob(id TEXT,data BLOB);").unwrap();
+        db.execute("INSERT INTO trajectory_metadata_blob VALUES ('main',?1)", [pb(1, &pb(1, b"file:///F%3A/A/w"))]).unwrap();
+        let quote = "こんにゃくの物理演算を作る";
+        db.execute("INSERT INTO steps VALUES (1,14,?1)", [pb(19, &pb(2, quote.as_bytes()))]).unwrap();
+        db.execute("INSERT INTO steps VALUES (2,NULL,NULL)", []).unwrap();
+        db.execute("INSERT INTO steps VALUES (3,14,'text')", []).unwrap();
+        assert_eq!(scan_antigravity(&f, quote, Some("F:/A/w")).map(|u| u.line_no), Some(1), "不正な行の前の発言を失わない");
+        db.execute("INSERT INTO steps VALUES (4,14,?1)", [pb(19, &pb(2, quote.as_bytes()))]).unwrap();
+        assert_eq!(scan_antigravity(&f, quote, Some("F:/A/w")).map(|u| u.line_no), Some(4), "不正な行の後の発言も探す");
+
+        let log = d.path().join("s.jsonl");
+        let line = |t: &str| serde_json::json!({"type":"user","sessionId":"S1","cwd":"F:/w","message":{"role":"user","content":t}}).to_string();
+        let mut bytes = line(quote).into_bytes();
+        bytes.extend_from_slice(b"\n\xff\xfe broken\n");
+        bytes.extend_from_slice(line("別の発言です").as_bytes());
+        std::fs::write(&log, bytes).unwrap();
+        let found = scan(&log, "claude-code", &norm(quote), Some("F:/w")).unwrap();
+        assert_eq!(found.line_no, 1);
+        assert_eq!(scan(&log, "claude-code", &norm("別の発言です"), Some("F:/w")).map(|u| u.line_no), Some(3), "不正な1行の後も行番号を保って読む");
+    }
+
+    #[test]
+    fn codex_skips_bad_utf8_without_losing_or_inventing_workspace_authority() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("s.jsonl");
+        let quote = "共有機能の全体目標を完了にしてください";
+        let meta = serde_json::json!({"type":"session_meta","payload":{"id":"S1","cwd":"F:/A/w"}}).to_string();
+        let user = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":quote}}).to_string();
+        let mut bytes = meta.as_bytes().to_vec();
+        bytes.extend_from_slice(b"\n\xff\xfe broken\n");
+        bytes.extend_from_slice(user.as_bytes());
+        std::fs::write(&file, &bytes).unwrap();
+        let found = scan(&file, "codex", quote, Some("F:/A/w")).unwrap();
+        assert_eq!(found.line_no, 3);
+        assert_eq!(found.session, "S1");
+        assert_eq!(found.line_sha256, hex::encode(sha2::Sha256::digest(user.as_bytes())));
+        assert!(scan(&file, "codex", quote, Some("F:/B/w")).is_none());
+        std::fs::write(&file, [b"\xff\xfe broken\n".as_slice(), user.as_bytes()].concat()).unwrap();
+        assert!(scan(&file, "codex", quote, Some("F:/A/w")).is_none(), "不正な行を飛ばしてもmetadata無しでは承認しない");
+        let assistant = serde_json::json!({"type":"event_msg","payload":{"type":"agent_message","message":quote}}).to_string();
+        std::fs::write(&file, format!("{meta}\n{assistant}")).unwrap();
+        assert!(scan(&file, "codex", quote, Some("F:/A/w")).is_none(), "Agentの本文をユーザー発言にしない");
     }
 }

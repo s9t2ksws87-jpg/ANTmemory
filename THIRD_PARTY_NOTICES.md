@@ -31,12 +31,14 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-## Version 4 runtime and models
+## Runtime and models (version 4 and later)
 
-The Rust implementation uses the locked Cargo graph. Full per-dependency notices and metadata are in [third_party/rust/README.md](third_party/rust/README.md). ANTmemory-owned V4 code is MIT licensed; dependency licenses are not changed.
+The Rust implementation uses the locked Cargo graph. Full per-dependency notices and metadata are in [third_party/rust/README.md](third_party/rust/README.md). ANTmemory-owned code is MIT licensed; dependency licenses are not changed.
 
 Windows distributions include Microsoft's ONNX Runtime 1.31.0 CPU libraries, under its MIT license and included upstream third-party notices: [third_party/onnxruntime](third_party/onnxruntime/). The runtime archive and extracted binaries are pinned in assets.lock.json.
 
 The Ruri model is cl-nagoya/ruri-v3-70m by Hayato Tsukagoshi and Ryohei Sasano, under Apache-2.0. The bundled INT8 ONNX export is byte-matched to mochiya98/ruri-v3-70m-onnx. The file is renamed from model_int8.onnx to model.onnx without changing its bytes. The original model card, export card and license are in [third_party/ruri](third_party/ruri/); fixed revisions, sources and checksums are in assets.lock.json.
 
-Historical JavaScript dependencies remain declared in legacy/v2/server/package-lock.json. Their packages and model weights are not part of the V4 binary distribution. No npm dependency is required by the native runtime or optional Node bridge.
+The English search model is sentence-transformers/all-MiniLM-L6-v2 under Apache-2.0, distributed as the unchanged FP32 ONNX export Xenova/all-MiniLM-L6-v2 (Apache-2.0). It is used when the language is English. Sources, revisions and checksums are in [third_party/minilm](third_party/minilm/) and assets.lock.json.
+
+Historical JavaScript dependencies remain declared in legacy/v2/server/package-lock.json. Their packages and model weights are not part of the binary distribution. No npm dependency is required by the native runtime or optional Node bridge.

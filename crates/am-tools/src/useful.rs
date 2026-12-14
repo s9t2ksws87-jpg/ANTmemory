@@ -15,7 +15,7 @@ pub const W_FOLLOWED: f64 = 0.4;
 pub const W_ANCHORED: f64 = 0.6;
 pub const W_GOAL_DONE: f64 = 0.2;
 pub const W_REJECTED: f64 = -1.0;
-pub const W_REFORMULATED: f64 = -0.2;
+pub const W_REFORMULATED: f64 = -W_RECALLED;
 /// 検索由来タグ：検索から選んで本文を読んだ（思い出す語の実績。有用性とは別に数える）。
 pub const W_RECALLED: f64 = 0.3;
 pub const RECALL_CAP: f64 = 1.0;
@@ -34,7 +34,7 @@ pub const USED_LIMIT: usize = 5;
 /// 読んでから「使った」とみなせる時間の範囲。
 pub const READ_WINDOW_HOURS: i64 = 24;
 
-fn days_since(ts: &str) -> f64 {
+pub(crate) fn days_since(ts: &str) -> f64 {
     chrono::DateTime::parse_from_rfc3339(ts)
         .map(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds() as f64 / 86400.0)
         .unwrap_or(0.0)
@@ -117,7 +117,7 @@ pub fn link_read(ws: &Workspace, s: &Session, id: &str, via: Option<&str>) -> (O
 pub fn make_use(ws: &Workspace, s: &Session, memory_id: &str, kind: &str, weight: f64, search_id: Option<String>) -> UseRecord {
     let terms = search_id.as_deref().map(|sid| query::search_terms(ws.conn(), sid).unwrap_or_default()).unwrap_or_default();
     // 接続をまたいで同じ参照を読み直しても、検索元の一会話（C0なら元接続）の一回分。
-    let scope_key = if matches!(kind, KIND_RECALLED | "rejected") {
+    let scope_key = if matches!(kind, KIND_RECALLED | "rejected" | "reformulated") {
         search_id
             .as_deref()
             .and_then(|sid| {
@@ -145,7 +145,7 @@ pub fn uses_for_write(ws: &Workspace, s: &Session, used: &[String], new_paths: &
     let mut cited = std::collections::HashSet::new();
     for (i, id) in used.iter().enumerate() {
         if i >= USED_LIMIT {
-            notes.push(format!("{id}（1回の書込で数えるのは{USED_LIMIT}件まで）"));
+            notes.push(tr!("{id}（1回の書込で数えるのは{USED_LIMIT}件まで）", "{id} (only {USED_LIMIT} are counted per write)"));
             continue;
         }
         match read.get(id) {
@@ -154,7 +154,7 @@ pub fn uses_for_write(ws: &Workspace, s: &Session, used: &[String], new_paths: &
                 cited.insert(id.clone());
                 notes.push(format!("{id}(cited)"));
             }
-            None => notes.push(format!("{id}（この会話で読んでいないため数えない）")),
+            None => notes.push(tr!("{id}（この会話で読んでいないため数えない）", "{id} (not counted: not read in this conversation)")),
         }
     }
     if !new_paths.is_empty() {
@@ -185,15 +185,19 @@ pub fn is_rephrase(old: &[String], new: &[String]) -> bool {
     if a.is_empty() || b.is_empty() || a == b {
         return false;
     }
+    // 同じ語へ絞る確認検索は「違ったので別の語で探し直した」証拠にならない。
+    if b.is_subset(&a) {
+        return false;
+    }
     let inter = a.intersection(&b).count() as f64;
     let union = a.union(&b).count() as f64;
     inter / union >= REPHRASE_MIN
 }
 
-/// 読んだ後に辿らず使わず、2分以内に言い換えた検索をした（C1/C2のときだけ）。
-/// 次の検索が別件なら、前に読んだ記憶を否定しない。
-pub fn reformulated(ws: &Workspace, s: &Session, level: Level, new_terms: &[String]) -> Vec<UseRecord> {
-    if level == Level::C0 || new_terms.is_empty() {
+/// 読んだ後に辿らず使わず、2分以内に言い換えた検索をした。C0は同一接続の観測だけを使う。
+/// 「役に立たなかった」とは確定せず、開いただけの検索語の弱い加点を取り消す。別件では取り消さない。
+pub fn reformulated(ws: &Workspace, s: &Session, _level: Level, new_terms: &[String]) -> Vec<UseRecord> {
+    if new_terms.is_empty() {
         return vec![];
     }
     let two_min = (chrono::Utc::now() - chrono::Duration::minutes(2)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -234,6 +238,7 @@ mod tests {
         assert!(!is_rephrase(&t(&["接地", "振動"]), &t(&["振動", "接地"])));
         assert!(!is_rephrase(&t(&["接地", "振動"]), &t(&["大会", "改善"])));
         assert!(!is_rephrase(&t(&["接地"]), &[]));
+        assert!(!is_rephrase(&t(&["接地", "振動", "閾値"]), &t(&["接地"])));
     }
 
     #[test]

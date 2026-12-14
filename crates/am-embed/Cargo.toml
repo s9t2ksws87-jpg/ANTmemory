@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+am-domain.workspace = true
 ort = { version = "2.0.0-rc.15", features = ["load-dynamic", "ndarray"] }
 sha2.workspace = true
 hex.workspace = true

@@ -1,6 +1,5 @@
 //! 人間用の読取り専用ビューア。Agent toolを呼ばず、閲覧を検索学習や作業の焦点へ混ぜない。
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 use am_store::{query, Store};
 use am_tools::{ctx::Workspace, workspace::Layout};
@@ -21,19 +20,19 @@ pub fn run(layout: Layout, port: u16, open: bool) -> anyhow::Result<()> {
         Err(e) => {
             if port != 0 && existing_viewer(port, &layout) {
                 let url = format!("http://127.0.0.1:{port}");
-                println!("起動済みのANTmemory Viewer: {url}");
+                println!("{}", tr!("起動済みのANTmemory Viewer: {url}", "ANTmemory Viewer already running: {url}"));
                 if open {
                     open_browser(&url);
                 }
                 return Ok(());
             }
-            return Err(anyhow!("ビューアを起動できません: {e}（別のポートは --port 3738）"));
+            return Err(anyhow!("{}", tr!("ビューアを起動できません: {e}（別のポートは --port 3738）", "Cannot start the viewer: {e} (another port: --port 3738)")));
         }
     };
     let address = server.server_addr().to_ip().context("TCP address")?;
     let authority = format!("127.0.0.1:{}", address.port());
     let url = format!("http://{authority}");
-    println!("ANTmemory Viewer: {url}\n読取り専用。終了は Ctrl+C");
+    println!("{}", tr!("ANTmemory Viewer: {url}\n読取り専用。終了は Ctrl+C", "ANTmemory Viewer: {url}\nRead-only. Quit with Ctrl+C"));
     if open {
         open_browser(&url);
     }
@@ -98,9 +97,9 @@ fn decode(s: &str) -> anyhow::Result<String> {
     while i < bytes.len() {
         match bytes[i] {
             b'%' => {
-                let pair = bytes.get(i + 1..i + 3).context("URLの%エンコードが不完全です")?;
-                let a = (pair[0] as char).to_digit(16).context("URLの%エンコードが不正です")?;
-                let b = (pair[1] as char).to_digit(16).context("URLの%エンコードが不正です")?;
+                let pair = bytes.get(i + 1..i + 3).context(pick!("URLの%エンコードが不完全です", "incomplete % encoding in the URL"))?;
+                let a = (pair[0] as char).to_digit(16).context(pick!("URLの%エンコードが不正です", "invalid % encoding in the URL"))?;
+                let b = (pair[1] as char).to_digit(16).context(pick!("URLの%エンコードが不正です", "invalid % encoding in the URL"))?;
                 out.push((a * 16 + b) as u8);
                 i += 3;
             }
@@ -148,19 +147,28 @@ fn param<'a>(p: &'a Params, key: &str) -> &'a str {
 }
 
 fn workspace(layout: &Layout, slug: &str) -> anyhow::Result<Workspace> {
-    if slug.is_empty() || slug == "." || slug == ".." || slug.contains(['/', '\\', ':']) {
-        bail!("作業空間の名前が不正です");
+    if !am_tools::workspace::valid_slug(slug) {
+        bail!("{}", tr!("作業空間の名前が不正です", "invalid workspace name"));
     }
     let stores = std::fs::canonicalize(layout.stores())?;
-    let path = std::fs::canonicalize(layout.store_dir(slug).join("v4.db")).context("V4の記憶が見つかりません")?;
+    let path = std::fs::canonicalize(layout.store_dir(slug).join("v4.db")).context(pick!("V4の記憶が見つかりません", "V4 store not found"))?;
+    // A store may be a junction to the registered project's local .antmemory.
+    // Authorize that exact DB, rather than every path outside stores/.
+    let root = am_tools::workspace::lookup_root(layout, slug).ok().flatten();
     if !path.starts_with(&stores) {
-        bail!("作業空間の外のDBは開けません");
+        let registered_db = root
+            .as_ref()
+            .filter(|root| root.is_absolute())
+            .and_then(|root| std::fs::canonicalize(root.join(".antmemory/v4.db")).ok());
+        if registered_db.as_deref() != Some(path.as_path()) {
+            bail!("{}", tr!("作業空間の外のDBは開けません", "cannot open a DB outside the workspace"));
+        }
     }
     let store = Store::open(&path, true)?;
     store.reader().pragma_update(None, "query_only", true)?;
     store.reader().busy_timeout(std::time::Duration::from_secs(2))?;
-    let registry: BTreeMap<String, PathBuf> = std::fs::read(layout.registry()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    Ok(Workspace::new(slug, registry.get(slug).cloned(), store, None, None, &crate::ipc::build_id())?)
+    // Ordinary stores remain readable without registry metadata.
+    Ok(Workspace::new(slug, root, store, None, None, &crate::ipc::build_id())?)
 }
 
 fn memory(v: &query::MemoryView, full: bool) -> Value {
@@ -239,7 +247,7 @@ fn api(layout: &Layout, path: &str, p: &Params) -> anyhow::Result<Value> {
         "/api/goal" => {
             let id = param(p, "id");
             if !query::goals(ws.conn())?.iter().any(|g| g.id == id) {
-                bail!("札が見つかりません: {id}");
+                bail!("{}", tr!("札が見つかりません: {id}", "card not found: {id}"));
             }
             let links = query::goal_links(ws.conn(), id)?;
             let total = links.len();
@@ -249,7 +257,7 @@ fn api(layout: &Layout, path: &str, p: &Params) -> anyhow::Result<Value> {
             Ok(json!({"reports":reports,"total":total,"history":history(&ws,id)?}))
         }
         "/api/states" => states(&ws, p),
-        _ => bail!("ページが見つかりません"),
+        _ => bail!("{}", tr!("ページが見つかりません", "page not found")),
     }
 }
 
@@ -312,7 +320,7 @@ fn memories(ws: &Workspace, p: &Params) -> anyhow::Result<Value> {
     let ids = st.query_map(params_from_iter(&args), |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
     let views = query::views(ws.conn(), &ids)?;
     let items = ids.iter().filter_map(|id| views.get(id)).map(|v| memory(v, false)).collect::<Vec<_>>();
-    Ok(json!({"items":items,"total":total,"page":page,"limit":limit,"search":"全文の語句検索"}))
+    Ok(json!({"items":items,"total":total,"page":page,"limit":limit,"search":pick!("全文の語句検索", "full-text search")}))
 }
 
 fn states(ws: &Workspace, p: &Params) -> anyhow::Result<Value> {
@@ -339,7 +347,7 @@ fn history(ws: &Workspace, id: &str) -> anyhow::Result<Value> {
 }
 
 fn detail(ws: &mut Workspace, id: &str) -> anyhow::Result<Value> {
-    let v = query::view(ws.conn(), id)?.context("記憶が見つかりません")?;
+    let v = query::view(ws.conn(), id)?.context(pick!("記憶が見つかりません", "record not found"))?;
     let mut result = memory(&v, true);
     result["history"] = history(ws, id)?;
     result["env"] = query::recorded_env(ws.conn(), id)?.unwrap_or(Value::Null);
@@ -360,6 +368,65 @@ fn detail(ws: &mut Workspace, id: &str) -> anyhow::Result<Value> {
 mod tests {
     use super::*;
     use am_domain::{ApplyCtx, Command, NewMemory};
+
+    fn link_store(target: &std::path::Path, link: &std::path::Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let output = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .creation_flags(0x08000000)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        }
+    }
+
+    #[test]
+    fn viewer_reads_registered_project_local_db_through_store_link() {
+        let d = tempfile::tempdir().unwrap();
+        let layout = Layout { antmemory_root: d.path().join("deployment") };
+        let root = d.path().join("game");
+        let memory_dir = root.join(".antmemory");
+        std::fs::create_dir_all(&memory_dir).unwrap();
+        std::fs::create_dir_all(layout.stores()).unwrap();
+        std::fs::create_dir_all(layout.registry().parent().unwrap()).unwrap();
+        let db = memory_dir.join("v4.db");
+        let mut store = Store::create(&db, "test").unwrap();
+        let mem = NewMemory {
+            id: "dddddddddd".into(), topic: "移転先の共有記憶".into(), content: "同じDBの原文".into(),
+            tags: vec![], importance: "medium".into(), expires_at: None, source_ref: None, anchors: vec![], env: None,
+        };
+        let _applied = store.apply(&ApplyCtx::default(), Command::Write { mem, reason: "fixture".into(), lineage: None, goal: None, uses: vec![] }).unwrap();
+        drop(store);
+        std::fs::write(layout.registry(), json!({"game": root}).to_string()).unwrap();
+        link_store(&memory_dir, &layout.store_dir("game"));
+        let before = std::fs::read(&db).unwrap();
+        let listed = api(&layout, "/api/workspaces", &Params::new()).unwrap();
+        assert!(listed["items"][0]["error"].is_null());
+        assert_eq!(listed["items"][0]["count"], 1);
+        let p = Params::from([("workspace".into(), "game".into()), ("id".into(), "dddddddddd".into())]);
+        assert_eq!(api(&layout, "/api/memories", &p).unwrap()["items"][0]["id"], "dddddddddd");
+        assert_eq!(api(&layout, "/api/memory", &p).unwrap()["content"], "同じDBの原文");
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        // The same link must fail if its registration is missing, mismatched,
+        // relative, or unreadable. Keep the normal stores/ boundary intact.
+        for registry in [json!({}), json!({"game": d.path().join("other")}), json!({"game": "game"})] {
+            std::fs::write(layout.registry(), registry.to_string()).unwrap();
+            assert!(workspace(&layout, "game").is_err());
+        }
+        std::fs::write(layout.registry(), "broken JSON").unwrap();
+        assert!(workspace(&layout, "game").is_err());
+        // Unlink the junction before the temporary project's recursive cleanup.
+        #[cfg(windows)]
+        std::fs::remove_dir(layout.store_dir("game")).unwrap();
+        #[cfg(unix)]
+        std::fs::remove_file(layout.store_dir("game")).unwrap();
+    }
 
     #[test]
     fn viewer_filters_before_paging_and_never_writes() {

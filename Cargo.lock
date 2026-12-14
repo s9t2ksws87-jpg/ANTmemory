@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "am-anchor"
-version = "4.0.0"
+version = "6.0.0"
 dependencies = [
  "am-domain",
  "hex",
@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "am-cli"
-version = "4.0.0"
+version = "6.0.0"
 dependencies = [
  "am-anchor",
  "am-domain",
@@ -49,6 +49,7 @@ dependencies = [
  "clap",
  "hex",
  "interprocess",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",
@@ -60,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "am-domain"
-version = "4.0.0"
+version = "6.0.0"
 dependencies = [
  "hex",
  "serde",
@@ -70,8 +71,9 @@ dependencies = [
 
 [[package]]
 name = "am-embed"
-version = "4.0.0"
+version = "6.0.0"
 dependencies = [
+ "am-domain",
  "anyhow",
  "hex",
  "ort",
@@ -83,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "am-store"
-version = "4.0.0"
+version = "6.0.0"
 dependencies = [
  "am-domain",
  "chrono",
@@ -98,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "am-tools"
-version = "4.0.0"
+version = "6.0.0"
 dependencies = [
  "am-anchor",
  "am-domain",

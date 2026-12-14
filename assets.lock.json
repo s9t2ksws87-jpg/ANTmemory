@@ -1,5 +1,5 @@
 {
-  "version": "4.0.0",
+  "version": "6.0.0",
   "onnxruntime_archive": {
     "url": "https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-win-x64-1.31.0.zip",
     "sha256": "3958d8a44984160692c1b4ffd0de3cb48f8c39f9d34bb31e433db06e30b82195"
@@ -16,6 +16,18 @@
       "url": "https://huggingface.co/cl-nagoya/ruri-v3-70m/resolve/07a8b0aba47d29d2ca21f89b915c1efe2c23d1cc/tokenizer.json",
       "sha256": "0a94ac9a0a02c067bdef25b72ae9f4ee33f48f552e55988d444f6d25eeb1d062",
       "bytes": 6724873
+    },
+    {
+      "path": "models/all-MiniLM-L6-v2/onnx/model.onnx",
+      "url": "https://huggingface.co/Xenova/all-MiniLM-L6-v2/resolve/751bff37182d3f1213fa05d7196b954e230abad9/onnx/model.onnx",
+      "sha256": "759c3cd2b7fe7e93933ad23c4c9181b7396442a2ed746ec7c1d46192c469c46e",
+      "bytes": 90387606
+    },
+    {
+      "path": "models/all-MiniLM-L6-v2/tokenizer.json",
+      "url": "https://huggingface.co/Xenova/all-MiniLM-L6-v2/resolve/751bff37182d3f1213fa05d7196b954e230abad9/tokenizer.json",
+      "sha256": "da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0",
+      "bytes": 711661
     },
     {
       "path": "runtime/bin/onnxruntime.dll",

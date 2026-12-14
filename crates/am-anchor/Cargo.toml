@@ -10,8 +10,6 @@ sha2.workspace = true
 hex.workspace = true
 serde.workspace = true
 am-domain.workspace = true
-
-[dev-dependencies]
 tempfile.workspace = true
 
 [lints]

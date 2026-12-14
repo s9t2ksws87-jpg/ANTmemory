@@ -124,16 +124,19 @@ pub fn list_count(conn: &Connection, agent: Option<&str>, tags: &[String]) -> Re
 }
 
 /// 棚卸しのUNKNOWN。履歴と解決済みは別々に選ぶ。
-pub fn unknown_page(conn: &Connection, resolved: bool, history: bool, limit: i64, offset: i64) -> Result<(Vec<UnknownRow>, i64)> {
+pub fn unknown_page(conn: &Connection, resolved: bool, history: bool, filter: &Filter, limit: i64, offset: i64) -> Result<(Vec<UnknownRow>, i64)> {
     let condition = "FROM memories m JOIN memory_state s ON s.id=m.id
         WHERE EXISTS(SELECT 1 FROM json_each(m.tags_json) WHERE value='tk:unknown')
         AND (?1 OR NOT EXISTS(SELECT 1 FROM relations r WHERE r.dst=m.id AND r.kind='resolves'))
         AND (?2 OR (s.status='active' AND (s.expires_at IS NULL OR s.expires_at > ?3)
-             AND NOT EXISTS(SELECT 1 FROM relations r WHERE r.dst=m.id AND r.kind='supersedes')))";
+             AND NOT EXISTS(SELECT 1 FROM relations r WHERE r.dst=m.id AND r.kind='supersedes')))
+        AND (?4 IS NULL OR m.author=?4) AND (?5='[]' OR EXISTS
+            (SELECT 1 FROM json_each(m.tags_json) t WHERE t.value IN (SELECT value FROM json_each(?5))))";
     let now = crate::now();
-    let total = conn.query_row(&format!("SELECT count(*) {condition}"), params![resolved, history, now], |r| r.get(0))?;
-    let mut st = conn.prepare(&format!("SELECT m.id {condition} ORDER BY s.updated_at DESC, m.id LIMIT ?4 OFFSET ?5"))?;
-    let ids: Vec<String> = st.query_map(params![resolved, history, now, limit, offset], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+    let tags = serde_json::to_string(&filter.tags).expect("tags");
+    let total = conn.query_row(&format!("SELECT count(*) {condition}"), params![resolved, history, now, filter.agent, tags], |r| r.get(0))?;
+    let mut st = conn.prepare(&format!("SELECT m.id {condition} ORDER BY s.updated_at DESC, m.id LIMIT ?6 OFFSET ?7"))?;
+    let ids: Vec<String> = st.query_map(params![resolved, history, now, filter.agent, tags, limit, offset], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
     let mut rows = vec![];
     for id in ids {
         if let Some(view) = view(conn, &id)? {
@@ -144,6 +147,29 @@ pub fn unknown_page(conn: &Connection, resolved: bool, history: bool, limit: i64
             rows.push(UnknownRow { view, resolved_by, derived });
         }
     }
+    Ok((rows, total))
+}
+
+/// 通常本文にある不明点の候補。登録UNKNOWNと混ぜず、未解決とも断定しない。
+/// 本文に不明点の印（日本語・英語。英語は V6）を含む記録。
+pub fn unknown_candidates_page(conn: &Connection, filter: &Filter, limit: i64, offset: i64) -> Result<(Vec<MemoryView>, i64)> {
+    // 照合：本文の印は言語の設定に依らず、日本語と英語の両方で拾う。
+    let condition = "FROM memories m JOIN memory_state s ON s.id=m.id
+        WHERE m.kind != 'unknown' AND s.status='active' AND s.visibility IN ('hot','warm')
+          AND (s.expires_at IS NULL OR s.expires_at > ?1)
+          AND NOT EXISTS(SELECT 1 FROM relations r WHERE r.dst=m.id AND r.kind='supersedes')
+          AND (instr(lower(m.content),'unknown')>0 OR instr(m.content,'未確認')>0
+            OR instr(m.content,'未検証')>0 OR instr(m.content,'未解決')>0 OR instr(m.content,'未確定')>0
+            OR instr(lower(m.content),'unverified')>0 OR instr(lower(m.content),'unconfirmed')>0 OR instr(lower(m.content),'unresolved')>0)
+          AND (?2 IS NULL OR m.author=?2) AND (?3='[]' OR EXISTS
+            (SELECT 1 FROM json_each(m.tags_json) t WHERE t.value IN (SELECT value FROM json_each(?3))))";
+    let now = crate::now();
+    let tags = serde_json::to_string(&filter.tags).expect("tags");
+    let total = conn.query_row(&format!("SELECT count(*) {condition}"), params![now, filter.agent, tags], |r| r.get(0))?;
+    let mut st = conn.prepare(&format!("SELECT m.id {condition} ORDER BY m.created_at DESC,m.id DESC LIMIT ?4 OFFSET ?5"))?;
+    let ids = st.query_map(params![now, filter.agent, tags, limit, offset], |r| r.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut rows = vec![];
+    for id in ids { if let Some(v) = view(conn, &id)? { rows.push(v); } }
     Ok((rows, total))
 }
 
@@ -330,6 +356,25 @@ pub struct UnknownRow {
     pub derived: i64,
 }
 
+/// UNKNOWNに明示的に結ばれた再観測。本文の類似から解決を推定しない。
+pub fn observations_of(conn: &Connection, id: &str, limit: i64) -> Result<Vec<MemoryView>> {
+    let mut st = conn.prepare(
+        "SELECT m.id FROM relations r JOIN memories m ON m.id=r.src JOIN memory_state s ON s.id=m.id
+         WHERE r.dst=?1 AND r.kind='derived_from'
+           AND EXISTS(SELECT 1 FROM json_each(m.tags_json) WHERE value='tk:observation')
+           AND s.status='active' AND s.visibility IN ('hot','warm')
+           AND (s.expires_at IS NULL OR s.expires_at > ?2)
+           AND NOT EXISTS(SELECT 1 FROM relations newer WHERE newer.dst=m.id AND newer.kind='supersedes')
+         ORDER BY m.created_at DESC, m.id DESC LIMIT ?3",
+    )?;
+    let ids = st.query_map(params![id, crate::now(), limit], |r| r.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut out = vec![];
+    for id in ids {
+        if let Some(v) = view(conn, &id)? { out.push(v); }
+    }
+    Ok(out)
+}
+
 pub fn unknowns(conn: &Connection, include_resolved: bool, limit: i64) -> Result<Vec<UnknownRow>> {
     let mut st = conn.prepare(
         "SELECT m.id,
@@ -367,6 +412,7 @@ pub fn state_list(conn: &Connection, query: Option<&str>, limit: i64, offset: i6
 
 #[derive(Debug, Clone)]
 pub struct StoredAnchor {
+    pub memory_id: String,
     pub ord: i64,
     pub raw: String,
     pub segment: String,
@@ -383,6 +429,7 @@ pub fn anchors_of(conn: &Connection, id: &str) -> Result<Vec<StoredAnchor>> {
         let a: String = r.get(3)?;
         let c: Option<String> = r.get(4)?;
         Ok(StoredAnchor {
+            memory_id: id.to_string(),
             ord: r.get(0)?,
             raw: r.get(1)?,
             segment: r.get(2)?,
@@ -400,6 +447,106 @@ pub fn memories_with_anchor_path(conn: &Connection, path: &str) -> Result<Vec<St
     let mut st = conn
         .prepare_cached("SELECT DISTINCT memory_id FROM anchors WHERE json_extract(anchor_json, '$.kind')='file' AND json_extract(anchor_json, '$.path')=?1")?;
     let rows = st.query_map([path], |r| r.get(0))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// ある記憶より後に書かれ、同じファイル（workspace相対パス）を取手に持つ、今も有効な記録。
+#[derive(Debug, Clone)]
+pub struct LaterRecord {
+    pub id: String,
+    pub created_at: String,
+    pub author: String,
+    pub topic: String,
+    /// 共通の取手のうち1つ（辞書順で最初）。
+    pub path: String,
+    /// 共通の取手すべて（V6）。`path` の名前だけでは「README.md」のどれかが分からなかった。
+    pub paths: Vec<String>,
+}
+
+/// 同じ現物の後の記録を、新しい順に `limit` 件と、その総数。
+/// 似ているかは推定しない。取手のパスが一致したという事実だけで選ぶ。
+/// 明示的に結ばれた記録（再観測・後継など、どちら向きでも）は既に表示されるので除く。
+///
+/// `max_sharers`：共通のファイルを取手に持つ記録がこの数を超えるファイルは、関係の手がかりにしない（V6）。
+/// 部屋のほとんどの作業が触るファイル（実利用の部屋では、ある設定ファイルが68件）が共通なだけで、
+/// トレーラーの記録に別の作業の記録が「後の記録」として出ていた（2026-12-14 claude-code の実利用）。
+/// 値は部屋の実データから `hub_cut` で決める。`None` なら今まで通り全部のファイルを使う。
+pub fn later_on_same_files(conn: &Connection, id: &str, limit: i64, max_sharers: Option<i64>) -> Result<(Vec<LaterRecord>, i64)> {
+    const FROM: &str = "FROM anchors a JOIN memories m ON m.id=a.memory_id JOIN memory_state s ON s.id=m.id
+         WHERE json_extract(a.anchor_json,'$.path') IN (
+                 SELECT json_extract(anchor_json,'$.path') FROM anchors
+                  WHERE memory_id=?1 AND json_extract(anchor_json,'$.kind')='file'
+                    AND COALESCE(json_extract(anchor_json,'$.external'),0)=0
+                    AND COALESCE(json_extract(anchor_json,'$.path'),'')!='')
+           AND (?3 IS NULL OR (SELECT count(DISTINCT x.memory_id) FROM anchors x
+                 WHERE json_extract(x.anchor_json,'$.path')=json_extract(a.anchor_json,'$.path')
+                   AND json_extract(x.anchor_json,'$.kind')='file') <= ?3)
+           AND json_extract(a.anchor_json,'$.kind')='file'
+           AND m.id!=?1 AND EXISTS(SELECT 1 FROM memories me WHERE me.id=?1
+                 AND (m.created_at > me.created_at OR (m.created_at = me.created_at AND m.rowid > me.rowid)))
+           AND s.status='active' AND s.visibility IN ('hot','warm')
+           AND (s.expires_at IS NULL OR s.expires_at > ?2)
+           AND NOT EXISTS(SELECT 1 FROM relations r WHERE (r.src=m.id AND r.dst=?1) OR (r.src=?1 AND r.dst=m.id))";
+    let now = crate::now();
+    let total: i64 = conn.prepare_cached(&format!("SELECT count(DISTINCT m.id) {FROM}"))?.query_row(params![id, now, max_sharers], |r| r.get(0))?;
+    if total == 0 {
+        return Ok((vec![], 0));
+    }
+    let mut st = conn.prepare_cached(&format!(
+        "SELECT m.id, m.created_at, m.author, m.topic, MIN(json_extract(a.anchor_json,'$.path')) {FROM}
+          GROUP BY m.id ORDER BY m.created_at DESC, m.id DESC LIMIT ?4"
+    ))?;
+    let rows = st.query_map(params![id, now, max_sharers, limit], |r| {
+        Ok(LaterRecord { id: r.get(0)?, created_at: r.get(1)?, author: r.get(2)?, topic: r.get(3)?, path: r.get(4)?, paths: vec![] })
+    })?;
+    let mut rows: Vec<LaterRecord> = rows.collect::<std::result::Result<_, _>>()?;
+    // 出す行（limit 件）だけ、共通の取手をすべて引く。パスは区切り文字で連結しない（パスに何が含まれても割らない）。
+    let mut paths = conn.prepare_cached(&format!("SELECT DISTINCT json_extract(a.anchor_json,'$.path') {FROM} AND m.id=?4 ORDER BY 1"))?;
+    for row in &mut rows {
+        row.paths = paths.query_map(params![id, now, max_sharers, row.id], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+    }
+    Ok((rows, total))
+}
+
+/// 「みんなが触るファイル」の切れ目：ファイルごとに、それを取手に持つ記録の数を数え、
+/// 多い方から1%に入るファイルの下限（99パーセンタイル）を返す。上限を決め打ちしない（部屋ごとに実データから）。
+/// ファイルが100種類以下の部屋では、どのファイルも外さない（`None`）。小さな部屋の関係を消さないため。
+/// 実測（実利用の部屋、2026-12-14）：8,490ファイル、中央値1・p90 4・p99 17・最大97。
+pub fn hub_cut(conn: &Connection) -> Result<Option<i64>> {
+    let mut st = conn.prepare_cached(
+        "SELECT count(DISTINCT memory_id) FROM anchors
+          WHERE json_extract(anchor_json,'$.kind')='file' AND COALESCE(json_extract(anchor_json,'$.path'),'')!=''
+          GROUP BY json_extract(anchor_json,'$.path')",
+    )?;
+    let mut counts: Vec<i64> = st.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+    if counts.len() <= 100 {
+        return Ok(None);
+    }
+    counts.sort_unstable();
+    Ok(Some(counts[counts.len() * 99 / 100]))
+}
+
+/// ファイルを指す取手の1つ。記憶ID・取手のパス・workspaceの外か・付いた経緯（explicit / touched / inherited など）・記憶の作成時刻。
+#[derive(Debug, Clone)]
+pub struct FileAnchorRow {
+    pub memory_id: String,
+    pub path: String,
+    pub external: bool,
+    pub origin: String,
+    pub created_at: String,
+}
+
+/// ファイルを指す全ての取手（新しい記憶から）。変わったファイルから「誰がなぜ」を逆引きするために使う。
+pub fn file_anchors(conn: &Connection) -> Result<Vec<FileAnchorRow>> {
+    let mut st = conn.prepare_cached(
+        "SELECT a.memory_id, json_extract(a.anchor_json, '$.path'), COALESCE(json_extract(a.anchor_json, '$.external'), 0), a.origin, m.created_at
+           FROM anchors a JOIN memories m ON m.id = a.memory_id
+          WHERE json_extract(a.anchor_json, '$.kind') = 'file' AND COALESCE(json_extract(a.anchor_json, '$.path'), '') != ''
+          ORDER BY m.created_at DESC, a.memory_id",
+    )?;
+    let rows = st.query_map([], |r| {
+        Ok(FileAnchorRow { memory_id: r.get(0)?, path: r.get(1)?, external: r.get::<_, i64>(2)? != 0, origin: r.get(3)?, created_at: r.get(4)? })
+    })?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
@@ -459,11 +606,13 @@ pub struct ProposalRow {
     pub quote: String,
     pub proposed_by: String,
     pub created_at: String,
+    /// 候補に留めた理由（照合できなかった等）。引用が空の「下ろす候補」では、これだけが手がかり。
+    pub reason: Option<String>,
 }
 
 pub fn open_proposals(conn: &Connection) -> Result<Vec<ProposalRow>> {
     let mut st =
-        conn.prepare("SELECT id, action, goal_id, title, quote, proposed_by, created_at FROM goal_proposals WHERE resolved_seq IS NULL ORDER BY created_at")?;
+        conn.prepare("SELECT id, action, goal_id, title, quote, proposed_by, created_at, reason FROM goal_proposals WHERE resolved_seq IS NULL ORDER BY created_at")?;
     let rows = st.query_map([], |r| {
         Ok(ProposalRow {
             id: r.get(0)?,
@@ -473,6 +622,7 @@ pub fn open_proposals(conn: &Connection) -> Result<Vec<ProposalRow>> {
             quote: r.get(4)?,
             proposed_by: r.get(5)?,
             created_at: r.get(6)?,
+            reason: r.get(7)?,
         })
     })?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -496,6 +646,13 @@ pub fn last_seq(conn: &Connection) -> Result<i64> {
 pub fn goal_links(conn: &Connection, goal: &str) -> Result<Vec<(String, String)>> {
     let mut st = conn.prepare("SELECT memory_id, created_at FROM goal_links WHERE goal_id=?1 ORDER BY created_at")?;
     let rows = st.query_map([goal], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// 札ごとの最後の報告の時刻（goal_links の新しい方）。札を「最近動いた順」に並べるために1回で引く。
+pub fn goal_last_links(conn: &Connection) -> Result<std::collections::HashMap<String, String>> {
+    let mut st = conn.prepare_cached("SELECT goal_id, max(created_at) FROM goal_links GROUP BY goal_id")?;
+    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
@@ -547,7 +704,7 @@ pub fn recent_searches(
 ) -> Result<Vec<(String, String, Vec<String>, Vec<String>)>> {
     let mut st = conn.prepare(
         "SELECT search_id, created_at, COALESCE(query_terms_json,'[]') FROM searches
-          WHERE origin='v4' AND created_at >= ?3 AND ((?2 IS NOT NULL AND conversation_id=?2) OR (?2 IS NULL AND conn_id=?1))
+          WHERE origin='v4' AND created_at >= ?3 AND ((?2 IS NOT NULL AND conversation_id=?2) OR (?2 IS NULL AND conn_id=?1 AND conversation_id IS NULL))
             AND (?4 IS NULL OR gen=?4)
           ORDER BY created_at DESC LIMIT 20",
     )?;
@@ -572,7 +729,7 @@ pub fn reads_in_scope(
 ) -> Result<Vec<(String, Option<String>, String)>> {
     let mut st = conn.prepare(
         "SELECT memory_id, search_id, created_at FROM reads
-          WHERE created_at >= ?3 AND ((?2 IS NOT NULL AND conversation_id=?2) OR (?2 IS NULL AND conn_id=?1))
+          WHERE created_at >= ?3 AND ((?2 IS NOT NULL AND conversation_id=?2) OR (?2 IS NULL AND conn_id=?1 AND conversation_id IS NULL))
             AND (?4 IS NULL OR gen=?4)
           ORDER BY created_at DESC",
     )?;
@@ -663,6 +820,17 @@ pub fn exists(conn: &Connection, id: &str) -> Result<bool> {
 }
 
 /// 渡したidのうち、母集団の条件を満たすもの。
+/// 通常の検索と同じ条件（可視性・履歴・tags・agent）を通る記憶を、新しく書かれた順に。
+pub fn newest_ids(conn: &Connection, f: &Filter, limit: i64) -> Result<Vec<String>> {
+    let now = crate::now();
+    let mut args = vec![Value::from(limit)];
+    let filter = f.sql(&mut args, &now);
+    let sql = format!("SELECT m.id FROM memories m JOIN memory_state s ON s.id=m.id WHERE 1=1{filter} ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?1");
+    let mut st = conn.prepare(&sql)?;
+    let rows = st.query_map(params_from_iter(args.iter().map(json_to_sql)), |r| r.get(0))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
 pub fn eligible_ids(conn: &Connection, f: &Filter, ids: Vec<String>) -> Result<Vec<String>> {
     if ids.is_empty() {
         return Ok(vec![]);
@@ -702,4 +870,65 @@ pub fn learned_tags_for_memory(conn: &Connection, id: &str) -> Result<Vec<TagRow
     let mut st = conn.prepare_cached("SELECT memory_id, term, class, raw, last_pos_at FROM learned_tags WHERE memory_id=?1 AND raw > 0")?;
     let rows = st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// 貼り紙が板に出ている日数。貼ったAgentは会話が終わると外しに戻れないので、板からは日数で下がる
+/// （記録そのものは残り、検索では普通に出る。貼り続けたいものは書き直す）。
+pub const PIN_DAYS: i64 = 7;
+
+fn pin_cutoff() -> String {
+    (chrono::Utc::now() - chrono::Duration::days(PIN_DAYS)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// 貼り紙：visibility=hot の有効な記録のうち、書かれて PIN_DAYS 日以内のもの（新しい順）。
+pub fn pinned(conn: &Connection, limit: i64) -> Result<Vec<MemoryView>> {
+    let now = crate::now();
+    let mut st = conn.prepare_cached(&format!(
+        "{VIEW_SQL} WHERE s.visibility='hot' AND s.status='active' AND (s.expires_at IS NULL OR s.expires_at > ?1)
+           AND m.created_at > ?3
+           AND NOT EXISTS(SELECT 1 FROM relations r WHERE r.dst=m.id AND r.kind='supersedes')
+         ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?2"
+    ))?;
+    let rows = st.query_map(params![now, limit, pin_cutoff()], |r| view_row(r, &now))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// 出入り：clientごとの、この部屋での最後の動き（接続・会話の観測・検索・書込のうち新しいもの）。新しい順。
+/// 検索と書込は直近の行だけを見る（長く使っても全件を走査しない）。
+pub fn presence(conn: &Connection) -> Result<Vec<(String, String)>> {
+    let mut st = conn.prepare_cached(
+        "SELECT who, max(t) FROM (
+            SELECT client AS who, started_at AS t FROM connections
+            UNION ALL
+            SELECT client, last_seen FROM conversations
+            UNION ALL
+            SELECT author, created_at FROM memories WHERE rowid > (SELECT COALESCE(max(rowid),0) FROM memories) - 500
+            UNION ALL
+            SELECT c.client, s.created_at FROM searches s JOIN connections c ON c.conn_id=s.conn_id
+             WHERE s.rowid > (SELECT COALESCE(max(rowid),0) FROM searches) - 500
+         ) GROUP BY who ORDER BY 2 DESC",
+    )?;
+    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+pub fn state_count(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row("SELECT count(*) FROM state", [], |r| r.get(0))?)
+}
+
+/// 札を掲げた会話が、最後に動いた時刻（会話を識別できるclientだけ。分からなければ None）。
+pub fn goal_poster_seen(conn: &Connection, goal: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row("SELECT c.last_seen FROM goals g JOIN conversations c ON c.conversation_id=g.posted_conversation WHERE g.id=?1", [goal], |r| r.get(0))
+        .optional()?)
+}
+
+pub fn pinned_count(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT count(*) FROM memory_state s JOIN memories m ON m.id=s.id
+          WHERE s.visibility='hot' AND s.status='active' AND (s.expires_at IS NULL OR s.expires_at > ?1) AND m.created_at > ?2
+            AND NOT EXISTS(SELECT 1 FROM relations r WHERE r.dst=s.id AND r.kind='supersedes')",
+        [crate::now(), pin_cutoff()],
+        |r| r.get(0),
+    )?)
 }

@@ -35,8 +35,8 @@ fn root_from_registry(from: &Path, registry: &Path) -> anyhow::Result<Option<Pat
     let Some(slug) = from.parent().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()) else {
         return Ok(None);
     };
-    let text = fs::read_to_string(registry).with_context(|| format!("{} を読めない", registry.display()))?;
-    let map: BTreeMap<String, String> = serde_json::from_str(&text).context("registryがJSONの対応表でない")?;
+    let text = fs::read_to_string(registry).with_context(|| tr!("{} を読めない", "cannot read {}", registry.display()))?;
+    let map: BTreeMap<String, String> = serde_json::from_str(&text).context(pick!("registryがJSONの対応表でない", "the registry is not a JSON mapping"))?;
     Ok(map.get(&slug).map(PathBuf::from))
 }
 
@@ -82,13 +82,13 @@ fn anchors_from_sources(batch: &V3Batch, root: &Path) -> (Vec<AnchorRow>, usize)
 /// 取手を現物と照合して観測として追記し、種類×結果の表を返す。
 fn observe(store: &mut Store, anchors: &[AnchorRow], root: Option<&Path>) -> anyhow::Result<serde_json::Value> {
     let Some(root) = root else {
-        return Ok(json!({ "skipped": "workspace rootが分からないため照合していない" }));
+        return Ok(json!({ "skipped": pick!("workspace rootが分からないため照合していない", "not verified because the workspace root is unknown") }));
     };
     let mut resolver = Resolver::new(root);
     let at = now();
     let obs: Vec<AnchorObservation> = anchors
         .iter()
-        .map(|a| AnchorObservation { memory_id: a.memory_id.clone(), ord: a.ord, observed_at: at.clone(), status: resolver.resolve(&a.anchor) })
+        .map(|a| AnchorObservation { memory_id: a.memory_id.clone(), ord: a.ord, observed_at: at.clone(), status: resolver.resolve(&a.anchor), comparison: None })
         .collect();
     let mut table: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
     let mut examples: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
@@ -108,8 +108,8 @@ fn observe(store: &mut Store, anchors: &[AnchorRow], root: Option<&Path>) -> any
 
 /// 同じMiniLMについて、v3（transformers.js）とv4（ort）のvectorを比べる。
 fn embedding_sample(layout: Option<&Layout>, store: &Store, n: usize) -> serde_json::Value {
-    let Some(l) = layout else { return json!({ "skipped": "rootが分からない" }) };
-    let Some(model) = am_embed::v3_model_dir(&l.antmemory_root) else { return json!({"skipped":"同値検査用のMiniLMが無い"}); };
+    let Some(l) = layout else { return json!({ "skipped": pick!("rootが分からない", "the root is unknown") }) };
+    let Some(model) = am_embed::v3_model_dir(&l.antmemory_root) else { return json!({"skipped":pick!("同値検査用のMiniLMが無い", "the MiniLM model for the equivalence check is missing")}); };
     let e = match am_embed::Embedder::load(&model) {
         Ok(e) => e,
         Err(err) => return json!({ "skipped": err.to_string() }),
@@ -122,7 +122,7 @@ fn embedding_sample(layout: Option<&Layout>, store: &Store, n: usize) -> serde_j
     let mut sims: Vec<f32> = vec![];
     for (topic, tags, content, blob) in &rows {
         let tags: Vec<String> = serde_json::from_str(tags).unwrap_or_default();
-        if let Ok(v) = e.embed(&am_embed::prepare_text(topic, &tags, content)) {
+        if let Ok(v) = e.embed(&am_embed::prepare_legacy_text(topic, &tags, content)) {
             sims.push(am_embed::dot(&v, &am_embed::from_blob(blob)));
         }
     }
@@ -141,7 +141,7 @@ struct Outcome {
 
 /// snapshotから読み、v4 DBを作って取り込み、取手を照合し、照合する。
 fn convert(from: &Path, snap_path: &Path, v4_path: &Path, root: Option<PathBuf>, layout: Option<&Layout>, sample: usize) -> anyhow::Result<Outcome> {
-    let snap_sha = v3read::snapshot(from, snap_path).context("snapshotを取れない")?;
+    let snap_sha = v3read::snapshot(from, snap_path).context(pick!("snapshotを取れない", "cannot take a snapshot"))?;
     let snap = v3read::open_read_only(snap_path)?;
     let mut batch = v3read::read(&snap, &from.display().to_string(), &snap_sha)?;
     let (anchors, orphan) = anchors_from_sources(&batch, &root.clone().unwrap_or_default());
@@ -150,7 +150,7 @@ fn convert(from: &Path, snap_path: &Path, v4_path: &Path, root: Option<PathBuf>,
     let imported = store.apply(&cx(), Command::ImportV3(Box::new(batch)))?;
     let resolution = observe(&mut store, &anchors, root.as_deref())?;
     let report = verify::verify(&snap, store.reader())?;
-    let emb = if sample > 0 { embedding_sample(layout, &store, sample) } else { json!({ "skipped": "標本なし" }) };
+    let emb = if sample > 0 { embedding_sample(layout, &store, sample) } else { json!({ "skipped": pick!("標本なし", "no samples") }) };
     Ok(Outcome {
         ok: report.ok(),
         report: json!({
@@ -170,11 +170,11 @@ fn write_reports(dir: &Path, prefix: &str, r: &serde_json::Value) -> anyhow::Res
 
 pub fn rehearse(from: &Path, out_dir: &Path, workspace_root: Option<PathBuf>, registry: Option<PathBuf>, sample: usize) -> anyhow::Result<bool> {
     if !from.is_file() {
-        bail!("{} が無い", from.display());
+        bail!("{}", tr!("{} が無い", "{} is missing", from.display()));
     }
     let v4_path = out_dir.join("v4.db");
     if v4_path.exists() {
-        bail!("{} が既にある。予行は毎回新しいディレクトリへ出す", v4_path.display());
+        bail!("{}", tr!("{} が既にある。予行は毎回新しいディレクトリへ出す", "{} already exists. Each rehearsal writes to a new directory", v4_path.display()));
     }
     fs::create_dir_all(out_dir)?;
     let root = match (workspace_root, registry) {
@@ -194,7 +194,7 @@ fn quiescent(v3: &Path) -> anyhow::Result<()> {
     let c = rusqlite::Connection::open(v3)?;
     c.busy_timeout(std::time::Duration::from_millis(500))?;
     c.execute_batch("BEGIN EXCLUSIVE; ROLLBACK;")
-        .map_err(|e| anyhow::anyhow!("v3のDBがまだ使われている（{e}）。v3のプロセスが残っていないか確かめる"))?;
+        .map_err(|e| anyhow::anyhow!("{}", tr!("v3のDBがまだ使われている（{e}）。v3のプロセスが残っていないか確かめる", "the v3 DB is still in use ({e}). Check that no v3 process is left")))?;
     Ok(())
 }
 
@@ -203,29 +203,29 @@ pub fn final_(layout: &Layout, slug: &str) -> anyhow::Result<bool> {
     let v3 = dir.join("store.db");
     let v4 = dir.join("v4.db");
     if !v3.is_file() {
-        bail!("{} が無い", v3.display());
+        bail!("{}", tr!("{} が無い", "{} is missing", v3.display()));
     }
     match crate::cutover::frozen_phase(layout, slug) {
-        None => bail!("{slug} は凍結されていない。先に `antmemory cutover freeze --store {slug}`"),
+        None => bail!("{}", tr!("{slug} は凍結されていない。先に `antmemory cutover freeze --store {slug}`", "{slug} is not frozen. First run `antmemory cutover freeze --store {slug}`")),
         Some((phase, _)) if phase != "quiescent" => {
-            bail!("{slug} の凍結は {phase}（v3の停止を確かめていない）。`antmemory cutover freeze --store {slug} --confirm-stop` で止め切る")
+            bail!("{}", tr!("{slug} の凍結は {phase}（v3の停止を確かめていない）。`antmemory cutover freeze --store {slug} --confirm-stop` で止め切る", "the freeze of {slug} is {phase} (v3 is not confirmed stopped). Stop it fully with `antmemory cutover freeze --store {slug} --confirm-stop`"))
         }
         _ => {}
     }
     // 凍結の後に起動されたv3が残っていないか、移す直前にもう一度数える（R9）。
     let procs = crate::cutover::v3_processes(layout)?;
     if !procs.is_empty() {
-        bail!("v3のプロセスが {}件 動いている（{:?}）。止めてから移す", procs.len(), procs.iter().map(|p| p.0).collect::<Vec<_>>());
+        bail!("{}", tr!("v3のプロセスが {}件 動いている（{:?}）。止めてから移す", "{} v3 processes are running ({:?}). Stop them before migrating", procs.len(), procs.iter().map(|p| p.0).collect::<Vec<_>>()));
     }
     if v4.exists() {
-        bail!("{} が既にある（移行済み）", v4.display());
+        bail!("{}", tr!("{} が既にある（移行済み）", "{} already exists (already migrated)", v4.display()));
     }
     quiescent(&v3)?;
     let snap = dir.join("v3-final-snapshot.db");
     if snap.exists() {
         fs::rename(&snap, dir.join(format!("v3-final-snapshot.{}.db", stamp())))?;
     }
-    let root = am_tools::workspace::lookup_root(layout, slug);
+    let root = am_tools::workspace::lookup_root(layout, slug).map_err(anyhow::Error::msg)?;
     let o = convert(&v3, &snap, &v4, root, Some(layout), 30)?;
     write_reports(&dir, "v4-migration-report", &o.report)?;
     if !o.ok {
@@ -237,27 +237,27 @@ pub fn final_(layout: &Layout, slug: &str) -> anyhow::Result<bool> {
                 fs::rename(&p, dir.join(format!("v4.db.failed-{st}{suffix}")))?;
             }
         }
-        println!("{slug}: 照合が一致しないので使わない（v4.db.failed-{st} に残した）。報告: {}", dir.join("v4-migration-report.md").display());
+        println!("{}", tr!("{slug}: 照合が一致しないので使わない（v4.db.failed-{st} に残した）。報告: {}", "{slug}: verification did not match, so it is not used (left as v4.db.failed-{st}). Report: {}", dir.join("v4-migration-report.md").display()));
         return Ok(false);
     }
     let r = &o.report["imported"];
-    println!("{slug}: 移行して照合が一致した（記憶 {}）", r["memories"]);
+    println!("{}", tr!("{slug}: 移行して照合が一致した（記憶 {}）", "{slug}: migrated and verified ({} memories)", r["memories"]));
     Ok(true)
 }
 
 pub fn late(layout: &Layout, slug: &str) -> anyhow::Result<()> {
     let dir = layout.store_dir(slug);
-    let frozen = fs::read_to_string(dir.join("V3_FROZEN")).context("V3_FROZEN が無い")?;
+    let frozen = fs::read_to_string(dir.join("V3_FROZEN")).context(pick!("V3_FROZEN が無い", "V3_FROZEN is missing"))?;
     let frozen_at = serde_json::from_str::<serde_json::Value>(&frozen)
         .ok()
         .and_then(|v| v["frozen_at"].as_str().map(String::from))
-        .context("V3_FROZEN に frozen_at が無い")?;
+        .context(pick!("V3_FROZEN に frozen_at が無い", "V3_FROZEN has no frozen_at"))?;
     let tmp = dir.join(format!("v3-late-snapshot.{}.db", stamp()));
     let sha = v3read::snapshot(&dir.join("store.db"), &tmp)?;
     let snap = v3read::open_read_only(&tmp)?;
     let mut batch = v3read::read(&snap, &dir.join("store.db").display().to_string(), &sha)?;
     let mut store = Store::open(&dir.join("v4.db"), false)?;
-    let root = am_tools::workspace::lookup_root(layout, slug);
+    let root = am_tools::workspace::lookup_root(layout, slug).map_err(anyhow::Error::msg)?;
     let (anchors, _) = anchors_from_sources(&batch, &root.clone().unwrap_or_default());
     batch.anchors = anchors;
     // 既にある記憶への、凍結後の変化（状態・関係）は自動では決めず、一覧で示す。
@@ -271,9 +271,9 @@ pub fn late(layout: &Layout, slug: &str) -> anyhow::Result<()> {
         .collect();
     let new = batch.chunks.iter().filter(|c| !known.contains(&c.id)).count();
     let r = store.apply(&cx(), Command::ImportV3Late(Box::new(batch)))?;
-    println!("凍結後にv3へ書かれた記憶 {new}件を取り込んだ: {:?}", r.counts);
+    println!("{}", tr!("凍結後にv3へ書かれた記憶 {new}件を取り込んだ: {:?}", "imported {new} memories written to v3 after the freeze: {:?}", r.counts));
     if !conflicts.is_empty() {
-        println!("既にある記憶への凍結後の変化 {}件（自動では反映しない）:", conflicts.len());
+        println!("{}", tr!("既にある記憶への凍結後の変化 {}件（自動では反映しない）:", "{} changes to existing memories after the freeze (not applied automatically):", conflicts.len()));
         for c in conflicts {
             println!("- {c}");
         }
@@ -283,14 +283,14 @@ pub fn late(layout: &Layout, slug: &str) -> anyhow::Result<()> {
 
 pub fn render_md(r: &serde_json::Value) -> String {
     let mut s = String::new();
-    s.push_str("# v3 → v4 移行\n\n");
-    s.push_str(&format!("- 元: `{}`\n", r["from"].as_str().unwrap_or("")));
+    s.push_str(pick!("# v3 → v4 移行\n\n", "# v3 → v4 migration\n\n"));
+    s.push_str(&tr!("- 元: `{}`\n", "- source: `{}`\n", r["from"].as_str().unwrap_or("")));
     s.push_str(&format!("- snapshot sha256: `{}`\n", r["snapshot_sha256"].as_str().unwrap_or("")));
     s.push_str(&format!("- build: {}\n\n", r["build"].as_str().unwrap_or("")));
     let v = &r["verify"];
-    s.push_str(&format!(
-        "## 照合: {}\n\n| 項目 | v3 | v4 | 一致 |\n| --- | --- | --- | --- |\n",
-        if v["ok"].as_bool() == Some(true) { "全て一致" } else { "**不一致あり**" }
+    s.push_str(&tr!(
+        "## 照合: {}\n\n| 項目 | v3 | v4 | 一致 |\n| --- | --- | --- | --- |\n", "## Verification: {}\n\n| Item | v3 | v4 | Match |\n| --- | --- | --- | --- |\n",
+        if v["ok"].as_bool() == Some(true) { pick!("全て一致", "all match") } else { pick!("**不一致あり**", "**mismatches found**") }
     ));
     for c in v["checks"].as_array().into_iter().flatten() {
         s.push_str(&format!(
@@ -302,32 +302,32 @@ pub fn render_md(r: &serde_json::Value) -> String {
         ));
     }
     if let Some(m) = v["mismatches"].as_array().filter(|m| !m.is_empty()) {
-        s.push_str(&format!("\n不一致 {} 件（先頭のみ）:\n", v["mismatch_total"]));
+        s.push_str(&tr!("\n不一致 {} 件（先頭のみ）:\n", "\n{} mismatches (first ones only):\n", v["mismatch_total"]));
         for x in m {
             s.push_str(&format!("- {}\n", x.as_str().unwrap_or("")));
         }
     }
-    s.push_str("\n## 既定値で補った状態\n\n");
+    s.push_str(pick!("\n## 既定値で補った状態\n\n", "\n## State filled with defaults\n\n"));
     let imp = &r["imported"];
-    s.push_str(&format!(
-        "- lifecycle行が無くactiveとした記憶: {}\n- visibility行が無くwarmとした記憶: {}\n- 記憶が無いのに付いていたsource_ref: {}\n",
+    s.push_str(&tr!(
+        "- lifecycle行が無くactiveとした記憶: {}\n- visibility行が無くwarmとした記憶: {}\n- 記憶が無いのに付いていたsource_ref: {}\n", "- memories set to active because they had no lifecycle row: {}\n- memories set to warm because they had no visibility row: {}\n- source_refs attached to no memory: {}\n",
         imp["status_defaulted"], imp["visibility_defaulted"], r["orphan_source_refs"]
     ));
     let e = &r["embedding_equivalence"];
     if e.get("skipped").is_none() {
-        s.push_str(&format!(
-            "\n## embedding（v3のvectorとv4の計算の一致）\n\n標本 {}・最小 {}・中央値 {}・0.999未満 {}\n",
+        s.push_str(&tr!(
+            "\n## embedding（v3のvectorとv4の計算の一致）\n\n標本 {}・最小 {}・中央値 {}・0.999未満 {}\n", "\n## Embedding (v3 vectors vs v4 computation)\n\nsamples {}, min {}, median {}, below 0.999: {}\n",
             e["sampled"], e["min"], e["median"], e["below_0_999"]
         ));
     }
-    s.push_str("\n## 取手の照合\n\n");
+    s.push_str(pick!("\n## 取手の照合\n\n", "\n## Anchor verification\n\n"));
     let a = &r["anchors"];
     if let Some(skip) = a["skipped"].as_str() {
         s.push_str(&format!("{skip}\n"));
         return s;
     }
-    s.push_str(&format!("workspace root: `{}`（git: {}）\n\n", a["workspace_root"].as_str().unwrap_or(""), a["git"]));
-    s.push_str("| 種類 | present | moved | same_content_at | recoverable_from_git | missing | not_checked |\n| --- | --- | --- | --- | --- | --- | --- |\n");
+    s.push_str(&tr!("workspace root: `{}`（git: {}）\n\n", "workspace root: `{}` (git: {})\n\n", a["workspace_root"].as_str().unwrap_or(""), a["git"]));
+    s.push_str(pick!("| 種類 | present | moved | same_content_at | recoverable_from_git | missing | not_checked |\n| --- | --- | --- | --- | --- | --- | --- |\n", "| Kind | present | moved | same_content_at | recoverable_from_git | missing | not_checked |\n| --- | --- | --- | --- | --- | --- | --- |\n"));
     if let Some(t) = a["by_kind_and_status"].as_object() {
         for (kind, st) in t {
             let g = |k: &str| st.get(k).and_then(|v| v.as_u64()).unwrap_or(0);

@@ -45,38 +45,34 @@ fn text(ws: &mut Workspace, s: &mut Session, tool: &str, args: serde_json::Value
     r.text
 }
 
+fn mcp_text(conn: &mut am_tools::mcp::Conn, tool: &str, args: serde_json::Value) -> String {
+    let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": tool, "arguments": args } });
+    let result: serde_json::Value = serde_json::from_str(&conn.handle_line(&req.to_string()).unwrap()).unwrap();
+    assert_eq!(result["result"]["isError"], false, "{result}");
+    result["result"]["content"][0]["text"].as_str().unwrap().to_string()
+}
+
 fn uses(ws: &Workspace, kind: &str) -> i64 {
     ws.conn().query_row("SELECT count(*) FROM uses WHERE kind=?1", [kind], |r| r.get(0)).unwrap()
 }
 
-fn context_revision(s: &str) -> String {
-    s.split("context_revision=").nth(1).expect("complete context stamp").split_whitespace().next().unwrap().to_string()
-}
-
 #[test]
-fn shared_context_cache_tracks_states_and_reference_lifecycle() {
+fn state_is_json_for_every_key_and_round_trips_to_cas() {
     let (_d, mut w) = ws();
     let mut s = Session::new("a", "codex", "test");
-    text(&mut w, &mut s, "set_state", json!({"key":"goal.current","value":{"final_goal":"ゲーム完成","purpose_memory_id":"aaaaaaaaaa"}}));
-    text(&mut w, &mut s, "set_state", json!({"key":"work.current","value":{"step":1,"blocking_unknown_ids":["bbbbbbbbbb"]}}));
-    let q = json!({"query":"", "context_key":"work.current", "known_revisions":{}});
-    let full = text(&mut w, &mut s, "search_context", q.clone());
-    assert!(full.contains("blocking_unknown_ids") && full.contains("接地は足の速度"));
-    let rev = context_revision(&full);
-    let mut retained = q.clone();
-    retained["known_revisions"] = json!({"@context":rev});
-    let cached = text(&mut w, &mut s, "search_context", retained.clone());
-    assert!(cached.contains("CONTEXT_UNCHANGED") && !cached.contains("ゲーム完成"), "{cached}");
-    text(&mut w, &mut s, "retract_context", json!({"id":"bbbbbbbbbb","reason":"再検討"}));
-    let changed = text(&mut w, &mut s, "search_context", retained.clone());
-    assert!(changed.contains("REFERENCE_STALE") && changed.contains("retracted") && context_revision(&changed) != rev);
-    text(&mut w, &mut s, "set_state", json!({"key":"work.current","value":{"step":2}}));
-    let changed2 = text(&mut w, &mut s, "search_context", retained);
-    assert_ne!(context_revision(&changed), context_revision(&changed2));
-    // 長い参照Rawは省略を明示し、保持したことにするstampを出さない。
-    text(&mut w, &mut s, "set_state", json!({"key":"work.current","value":{"large":"巨大な本文".repeat(1000)}}));
-    let compact = text(&mut w, &mut s, "search_context", q);
-    assert!(compact.contains("CONTEXT_INCOMPLETE") && !compact.contains("context_revision="));
+    for key in ["goal.current", "work.current"] {
+        for value in [json!({"purpose_memory_id":"aaaaaaaaaa"}), json!("文🧠\r\n"), json!(null), json!([1,true]), json!(42)] {
+            text(&mut w, &mut s, "set_state", json!({"key":key,"value":value}));
+            let raw = text(&mut w, &mut s, "get_state", json!({"key":key}));
+            let expected: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(expected, value);
+            text(&mut w, &mut s, "set_state", json!({"key":key,"expected_value":expected,"value":{"done":true}}));
+        }
+    }
+    assert_eq!(text(&mut w, &mut s, "get_state", json!({"key":"missing"})), "null");
+    let invalid = call(&mut w, &mut s, "get_state", &json!({"key":"goal.current", "verbose":true}));
+    assert!(invalid.is_error, "JSON値へ診断を混ぜた成功応答にはしない");
+    assert!(text(&mut w, &mut s, "show_goals", json!({})).contains("未設定"));
 }
 
 #[test]
@@ -216,6 +212,8 @@ fn r6_new_generation_does_not_link_old_searches() {
         source: Some("compact".into()),
         tool_name: None,
         tool_input: serde_json::Value::Null,
+        tool_response: serde_json::Value::Null,
+        error: None,
     };
     let _ = am_tools::hooks::apply(&mut w, &ev, "t").unwrap();
     let r = text(&mut w, &mut s, "read_context", json!({ "id": "bbbbbbbbbb", "verbose": true }));
@@ -230,7 +228,11 @@ fn overall_goal_cannot_be_closed_with_its_posting_quote() {
     let proj = home.path().join(".claude/projects/ws");
     std::fs::create_dir_all(&proj).unwrap();
     let line = |t: &str| json!({ "type": "user", "sessionId": "S3", "cwd": "ws", "message": { "role": "user", "content": t } }).to_string();
-    std::fs::write(proj.join("S3.jsonl"), [line("徒競走のゲームを作りたい"), line("徒競走のゲームはもう終わりにしよう")].join("\n")).unwrap();
+    std::fs::write(
+        proj.join("S3.jsonl"),
+        [line("前の徒競走の企画はやめにしたい"), line("徒競走のゲームを作りたい"), line("徒競走のゲームはもう終わりにしよう")].join("\n"),
+    )
+    .unwrap();
     // このtestだけがホームを差し替える（他のtestは会話ログを読まない）。
     std::env::set_var("USERPROFILE", home.path());
     std::env::set_var("HOME", home.path());
@@ -246,8 +248,79 @@ fn overall_goal_cannot_be_closed_with_its_posting_quote() {
     assert!(r.contains("下ろす候補"), "{r}");
     let board = text(&mut w, &mut s, "show_goals", json!({}));
     assert!(board.contains("g1 徒競走ゲーム") && board.contains("下ろす候補（未確認）"), "{board}");
+    // どの発言にも含まれ得る短い引用では照合しない。
+    let r = text(&mut w, &mut s, "close_goal", json!({ "id": "g1", "quote": "終わりにしよう" }));
+    assert!(r.contains("下ろす候補") && r.contains("短すぎる"), "{r}");
+    // 掲げる前の発言では下ろさない（会話ログの行の順で確かめる）。
+    let r = text(&mut w, &mut s, "close_goal", json!({ "id": "g1", "quote": "企画はやめにしたい" }));
+    assert!(r.contains("下ろす候補") && r.contains("掲げる前のもの"), "{r}");
     let ok = text(&mut w, &mut s, "close_goal", json!({ "id": "g1", "quote": "もう終わりにしよう" }));
     assert!(ok.contains("札を下ろした: g1"), "{ok}");
+    // 同じ終了発言に複数の目標を含めることはできる（発言の意図は呼んだ側が確認する）。
+    let p = text(&mut w, &mut s, "post_goal", json!({ "kind": "overall", "title": "徒競走ゲーム2", "quote": "徒競走のゲームを作りたい" }));
+    assert!(p.contains("札を掲げた: g2"), "{p}");
+    // MCPの接続を通すときは、workspaceのlockの外で照合した結果を使い、呼出しの後に残さない。
+    let mut log = std::fs::read_to_string(proj.join("S3.jsonl")).unwrap();
+    log.push('\n');
+    log.push_str(&line("走り幅跳びに移るので徒競走2も終わり"));
+    std::fs::write(proj.join("S3.jsonl"), &log).unwrap();
+    let mut conn = am_tools::mcp::Conn { ws: std::sync::Arc::new(std::sync::Mutex::new(w)), session: s };
+    let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "close_goal", "arguments": { "id": "g2", "quote": "徒競走2も終わり" } } });
+    let out = conn.handle_line(&req.to_string()).unwrap();
+    assert!(out.contains("札を下ろした: g2"), "{out}");
+    assert!(conn.session.preverified.is_none());
+
+    // 1つのユーザー発言の別々の引用で、明示された2つの全体目標を下ろせる。
+    log.push('\n');
+    log.push_str(&line("制作Aと制作Bを全体目標として進めたい"));
+    std::fs::write(proj.join("S3.jsonl"), &log).unwrap();
+    for (id, title) in [("g3", "制作A"), ("g4", "制作B")] {
+        let posted = mcp_text(&mut conn, "post_goal", json!({ "kind": "overall", "title": title, "quote": "制作Aと制作Bを全体目標として進めたい" }));
+        assert!(posted.contains(&format!("札を掲げた: {id}")), "{posted}");
+    }
+    log.push('\n');
+    log.push_str(&line("制作Aの全体目標は完了です。制作Bの全体目標も完了です。"));
+    std::fs::write(proj.join("S3.jsonl"), &log).unwrap();
+    for (id, quote) in [("g3", "制作Aの全体目標は完了です"), ("g4", "制作Bの全体目標も完了です")] {
+        let closed = mcp_text(&mut conn, "close_goal", json!({ "id": id, "quote": quote }));
+        assert!(closed.contains(&format!("札を下ろした: {id}")), "{closed}");
+    }
+    {
+        let w = conn.ws.lock().unwrap();
+        let mut st = w.conn().prepare(
+            "SELECT g.state, x.file, x.line_no, x.quoted_span FROM goals g JOIN utterances x ON x.id=json_extract(g.close_basis_json,'$.utterance_id') WHERE g.id IN ('g3','g4') ORDER BY g.id",
+        ).unwrap();
+        let basis: Vec<(String, String, i64, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!(basis.len(), 2);
+        assert!(basis.iter().all(|b| b.0 == "done"));
+        assert_eq!((&basis[0].1, basis[0].2), (&basis[1].1, basis[1].2));
+        assert_ne!(basis[0].3, basis[1].3, "引用ごとのRawへの取手を保持する");
+    }
+
+    // 呼出し元Claudeに古い一致があっても、別clientにある掲示後の正当な発言まで探す。
+    let posted = mcp_text(&mut conn, "post_goal", json!({ "kind": "overall", "title": "共有機能", "quote": "徒競走のゲームを作りたい" }));
+    assert!(posted.contains("札を掲げた: g5"), "{posted}");
+    let closing_quote = "共有している全体目標の作業は完了です";
+    log.push('\n');
+    log.push_str(&json!({ "type": "user", "sessionId": "S3", "cwd": "ws", "timestamp": "2000-01-01T00:00:00Z", "message": { "role": "user", "content": closing_quote } }).to_string());
+    std::fs::write(proj.join("S3.jsonl"), &log).unwrap();
+    let codex = home.path().join(".codex/sessions/2026/10/25");
+    std::fs::create_dir_all(&codex).unwrap();
+    let closing_time = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    let valid = [
+        json!({"type":"session_meta","payload":{"id":"codex-finish","cwd":"ws"}}).to_string(),
+        json!({"type":"event_msg","timestamp":closing_time,"payload":{"type":"user_message","message":closing_quote}}).to_string(),
+    ].join("\n");
+    std::fs::write(codex.join("rollout-valid.jsonl"), valid).unwrap();
+    let closed = mcp_text(&mut conn, "close_goal", json!({ "id": "g5", "quote": closing_quote }));
+    assert!(closed.contains("札を下ろした: g5"), "{closed}");
+    let w = conn.ws.lock().unwrap();
+    let provenance: (String, String) = w.conn().query_row(
+        "SELECT x.client, x.session FROM goals g JOIN utterances x ON x.id=json_extract(g.close_basis_json,'$.utterance_id') WHERE g.id='g5'",
+        [], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap();
+    assert_eq!(provenance, ("codex".into(), "codex-finish".into()));
 }
 
 #[test]
@@ -310,7 +383,7 @@ fn goals_are_forgiving() {
     assert!(r.contains("候補（未確認）"), "{r}");
     // v3の慣習の set_state("goal.current") も書ける（正式な全体目標にはしない）。
     let r = text(&mut w, &mut s, "set_state", json!({ "key": "goal.current", "value": { "final_goal": "x" } }));
-    assert!(r.contains("written") && r.contains("共有state"), "{r}");
+    assert!(r.contains("written") && !r.contains("共有state"), "{r}");
 }
 
 #[test]
@@ -383,22 +456,35 @@ fn not_relevant_read_does_not_teach_the_query() {
 }
 
 #[test]
-fn shared_context_is_shown_once_per_connection_while_unchanged() {
+fn verbose_search_does_not_expand_legacy_goal_state() {
     let (_d, mut w) = ws();
     let mut s = Session::new("c1", "codex", "t");
     let _ = text(&mut w, &mut s, "set_state", json!({"key":"goal.current","value":{"final_goal":"ゲーム完成","purpose_memory_id":"aaaaaaaaaa"}}));
-    let first = text(&mut w, &mut s, "search_context", json!({ "query": "接地", "context_key":"goal.current", "token_budget":2000 }));
-    assert!(first.contains("ゲーム完成"), "{first}");
-    let second = text(&mut w, &mut s, "search_context", json!({ "query": "大会", "context_key":"goal.current", "token_budget":2000 }));
-    assert!(second.contains("前回の表示から変化なし") && !second.contains("ゲーム完成"), "{second}");
-    // 変われば、また全体。
-    let _ = text(&mut w, &mut s, "set_state", json!({"key":"goal.current","value":{"final_goal":"ゲーム公開","purpose_memory_id":"aaaaaaaaaa"}}));
-    let third = text(&mut w, &mut s, "search_context", json!({ "query": "大会", "context_key":"goal.current", "token_budget":2000 }));
-    assert!(third.contains("ゲーム公開"), "{third}");
-    // 別の接続は初めから全体を見る。
-    let mut s2 = Session::new("c2", "codex", "t");
-    let other = text(&mut w, &mut s2, "search_context", json!({ "query": "大会", "context_key":"goal.current", "token_budget":2000 }));
-    assert!(other.contains("ゲーム公開"), "{other}");
+    let found = text(&mut w, &mut s, "search_context", json!({"query":"接地", "verbose":true}));
+    assert!(!found.contains("SHARED_CONTEXT") && !found.contains("CONTEXT_INCOMPLETE") && !found.contains("ゲーム完成"), "{found}");
+    let old_argument = text(&mut w, &mut s, "search_context", json!({"query":"接地","context_key":"goal.current"}));
+    assert!(old_argument.contains("未対応の引数: context_key"));
+    assert!(!old_argument.contains("SHARED_CONTEXT"));
+    let value = text(&mut w, &mut s, "get_state", json!({"key":"goal.current"}));
+    assert!(serde_json::from_str::<serde_json::Value>(&value).unwrap().get("purpose_memory_id").is_some(), "保存値は消さない");
+}
+
+#[test]
+fn c0_reformulation_cancels_only_weak_recall_in_the_observed_connection() {
+    let (_d, mut w) = ws();
+    let mut s = Session::new("c0", "antigravity", "t");
+    let found = text(&mut w, &mut s, "search_context", json!({"query":"接地 振動 quartzcheck", "search_mode":"bm25"}));
+    let reference = found.split("**read:** `").nth(1).unwrap().split('`').next().unwrap().to_string();
+    let mid = reference.split('@').next().unwrap().to_string();
+    text(&mut w, &mut s, "read_context", json!({"id":reference}));
+    let mut other = Session::new("another", "antigravity", "t");
+    text(&mut w, &mut other, "search_context", json!({"query":"接地 振動 quartzcheck 別方式", "search_mode":"bm25"}));
+    assert_eq!(uses(&w, "reformulated"), 0, "別接続の閲覧を推測で取り消さない");
+    text(&mut w, &mut s, "search_context", json!({"query":"接地 振動 quartzcheck 別方式", "search_mode":"bm25"}));
+    assert_eq!(uses(&w, "reformulated"), 1);
+    let rows = am_store::query::learned_tags_for_memory(w.conn(), &mid).unwrap();
+    assert!(rows.iter().filter(|r| r.2 == "recall").all(|r| r.3 <= 1e-9), "{rows:?}");
+    assert!(!rows.iter().any(|r| r.2 == "useful"), "未採用と無用を混同しない");
 }
 
 #[test]
@@ -424,9 +510,16 @@ fn goal_id_alias_enters_shows_children_and_can_be_edited_without_search() {
     text(&mut w, &mut s, "show_goals", json!({"id":"none"}));
     assert!(s.focus.is_none());
     let tools = am_tools::tools::list();
-    assert_eq!(tools["tools"].as_array().unwrap().len(), 19);
+    // V5の一覧は12個（見る4・置く4・掲げる3・共有の値1）。v4までの名前は一覧に出さず、同じ処理へ行く。
+    assert_eq!(tools["tools"].as_array().unwrap().len(), 12);
+    for (old, _) in am_tools::tools::FOLDED {
+        assert!(!tools["tools"].as_array().unwrap().iter().any(|t| t["name"] == *old), "{old}");
+    }
     let show = tools["tools"].as_array().unwrap().iter().find(|t| t["name"] == "show_goals").unwrap();
     assert_eq!(show["inputSchema"]["properties"]["id"]["type"], "string");
+    // 毎回の会話に入る量を見張る（2026-11-10：v4の20個は13,566字・使い方の案内は755字だった）。
+    assert!(tools.to_string().chars().count() < 8_000, "tool定義が {} 字", tools.to_string().chars().count());
+    assert!(am_tools::tools::instructions().chars().count() < 220, "案内が {} 字", am_tools::tools::instructions().chars().count());
 }
 
 #[test]

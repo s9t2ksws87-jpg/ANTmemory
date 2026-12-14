@@ -286,8 +286,8 @@ fn learned_summary_counts_each_conversation_once() {
         .unwrap();
     let rows = query::learned_tags_for_memory(s.reader(), "aaaaaaaaaa").unwrap();
     let raw = |class: &str| rows.iter().find(|r| r.2 == class).map(|r| r.3).unwrap();
-    assert!((raw("useful") - 1.2).abs() < 1e-9, "{rows:?}");
-    assert!((raw("recall") - 0.3).abs() < 1e-9, "{rows:?}");
+    assert!((raw("useful") - 1.4).abs() < 1e-9, "言い換えは有用性を否定しない: {rows:?}");
+    assert!((raw("recall") - 0.1).abs() < 1e-9, "{rows:?}");
 }
 
 #[test]
@@ -325,7 +325,7 @@ fn old_rejection_rebuilds_only_derived_recall_and_respects_freeze() {
     let s = Store::open(&db, false).unwrap();
     let strength: f64 = s.reader().query_row("SELECT raw FROM learned_tags WHERE class='recall' AND term='needle'", [], |r| r.get(0)).unwrap();
     assert!(strength <= 0.0);
-    assert_eq!(query::meta(s.reader(), "learning_rules_version").unwrap().as_deref(), Some("2"));
+    assert_eq!(query::meta(s.reader(), "learning_rules_version").unwrap().as_deref(), Some("3"));
     assert_eq!(events(&s), count);
     assert_eq!(s.reader().query_row("SELECT count(*) FROM learned_evidence", [], |r| r.get::<_, i64>(0)).unwrap(), evidence);
     assert_eq!(query::view(s.reader(), "aaaaaaaaaa").unwrap().unwrap().content, body);

@@ -6,6 +6,7 @@
 // v3: authorを全文索引へ戻す。v2からは派生索引だけをtransaction内で再構築する。
 pub const SCHEMA_VERSION: i64 = 4;
 
+// 照合：SQL の中の注釈（表示しない）。
 pub const SCHEMA: &str = r#"
 CREATE TABLE meta (
   key   TEXT PRIMARY KEY,
@@ -297,6 +298,7 @@ CREATE INDEX idx_learned_tags_term ON learned_tags(term);
 "#;
 
 /// schema 3 → 4 で足すもの（新しいDBの SCHEMA にも同じ文が入っている）。
+// 照合：SQL の中の注釈（表示しない）。
 pub const UPGRADE_3_TO_4: &str = r#"
 -- schema 4：長く使ったときの重さを抑える（会話ごとの検索・読取りの索引と、学習tagsの集計）。
 CREATE INDEX IF NOT EXISTS idx_searches_conv ON searches(conversation_id, created_at);

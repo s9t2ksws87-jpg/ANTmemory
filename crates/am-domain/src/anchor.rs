@@ -64,6 +64,9 @@ pub struct AnchorObservation {
     pub ord: u32,
     pub observed_at: String,
     pub status: AnchorStatus,
+    /// 詳細照合を行ったときの比較結果。場所だけの照合ではNone。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<String>,
 }
 
 /// 記録したときの現物の指紋。daemonが自動で取る（§3.5）。

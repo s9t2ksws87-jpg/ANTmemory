@@ -44,7 +44,7 @@ pub fn snapshot(src: &Path, dst: &Path) -> Result<String> {
         backup.run_to_completion(256, Duration::ZERO, None)?;
     }
     drop(to);
-    let bytes = std::fs::read(dst).map_err(|e| crate::StoreError::Precondition(format!("snapshotを読めない: {e}")))?;
+    let bytes = std::fs::read(dst).map_err(|e| crate::StoreError::Precondition(tr!("snapshotを読めない: {e}", "cannot read the snapshot: {e}")))?;
     Ok(hex::encode(Sha256::digest(&bytes)))
 }
 

@@ -1,22 +1,26 @@
-# Release 4.0.0 validation
+# Release 6.0.0 validation
 
-The V4 source is based on reviewed development revision 4634d5d9ac38d1ff4abe982f534601a5cf557a12. Public metadata uses version 4.0.0/MIT and an exact MCP version; legacy-writer discovery also recognizes the archived public-2.x path. Cross-platform hook paths explicitly reject absolute Windows drive/UNC paths outside the workspace, including when tested on Linux. No development stores, registries or conversation material are part of the export.
+The 6.0.0 source is the development tree tagged v6.0.0 (development commit 7153e03, tree identical to e87bba6), exported with public metadata (version 6.0.0, MIT), the archived public-2.x writer path that legacy-writer discovery recognizes, and comments that name no private project. No development stores, registries or conversation material are part of the export.
 
-## Reproduce
+## What was run (Windows 11 x64, 2026-12-15)
 
-Local Windows validation for this release: 89 Rust tests passed, one model-family stress test was ignored, and clippy completed without warnings. The isolated source smoke passed 25 checks including public-2.x migration. A complete installation with the pinned runtime/model passed 31 checks, including actual semantic inference and both Node compatibility launchers. These results cover the fixtures and build described here.
+- `cargo test --workspace --release --locked`: 204 passed, 1 ignored (the model-family stress test that needs both downloaded models), 0 failed.
+- `cargo clippy --workspace --all-targets --release --locked -- -D warnings`: no warnings.
+- Source layout, Japanese: `python scripts/smoke_mcp.py --migration --upgrade-from <4.0.0 antmemory.exe>`: 34 checks passed.
+- Source layout, English: the same with `--lang en`: 35 checks passed.
+- Extracted ZIP in a path with a space and Japanese characters, Japanese: `--exe … --release-root … --semantic --compat --migration --lang ja`: 38 checks passed; records were embedded with cl-nagoya/ruri-v3-70m.
+- The same extracted ZIP, English: `--lang en`: 39 checks passed; records were embedded with Xenova/all-MiniLM-L6-v2; instructions and tool descriptions contain no Japanese.
+- `scripts/setup_clients.py` against two fake home folders (fresh configurations, and configurations holding an older ANTmemory entry, other servers, an older work-room section, 4-space YAML and a multi-line TOML array): preview wrote nothing; apply changed only the ANTmemory entry, section and hooks; a second run reported nothing to change; the resulting TOML and YAML parse with tomllib and PyYAML; backups were written.
 
-```text
-cargo test --workspace --release --locked
-cargo clippy --workspace --all-targets --release --locked -- -D warnings
-cargo build --release --locked -p am-cli
-python scripts/smoke_mcp.py --migration
-```
+The smoke checks cover: the twelve-tool list and its language, the board, search budget (≤1,400 estimated tokens), Raw and partial reads, read-reference learning across reconnection and its later rejection, correction/withdrawal/restoration with history, compare-and-set shared state, an older tool name, UNKNOWN resolution, card focus and report links, bounded lists, a record/card/shared value written by the 4.0.0 executable read unchanged (`--upgrade-from`), the daemon's language, semantic inference with the expected model, both Node compatibility launchers, the read-only Viewer over HTTP, public-2.x migration (source DB unchanged; Raw, lifecycle, state and extra tables kept) and `doctor --all`.
 
-The smoke runner creates disposable isolated data under ignored runtime/. Migration fixtures use the real public-2.x native DB layer and its original audit SQL declarations, without model downloads. It exercises Raw, withdrawal/state, and unmapped tables; real user databases still require rehearsal and equality checks.
+GitHub's workflow runs the Rust tests, clippy, the Japanese smoke with migration and the English smoke on Windows and Linux; Linux checks the core and BM25 path, not the Windows runtime libraries or model inference.
 
-For a full Windows ZIP, run smoke_mcp.py with --exe and --release-root pointing into a freshly extracted package, plus --semantic --migration --compat. This clears inherited ANT_MEMORY/ORT settings, verifies normal executable-relative root/model discovery, requires actual semantic inference, tests normal MCP operations and checks the read-only Viewer via HTTP. Node is needed only for --migration and --compat. Source/build/model checks are distinct from user data migration and real-world usefulness.
+## Not covered
 
-The ignored per-run result.json and text/log files are executable evidence. The release SHA256SUMS and manifest bind the published package to its files and source commit. GitHub's test workflow checks Windows and Linux core paths; Windows model inference is additionally checked locally against the packaged runtime/model.
+- The setup script was not run against a live client installation for this release; only the file changes were checked. Whether each client accepts the result is observed by its next start.
+- Agents using the English instructions in real work have not been observed yet. The Japanese instructions were checked blind (the agent was not told which version it had) with Claude Sonnet 5.5 through `claude -p` and Hermes, and with an OpenRouter free model through Hermes, each on its own copy of a long-used room.
+- Going back from 6.0.0 to 4.0.0 on a store 6.0.0 has written.
+- Search relevance on every query, provider token savings, and conversation-log formats other than those in the fixtures. C0/C1 clients, unmatched overall-goal quotes and unlinked historical revisions keep their documented limits.
 
-One existing model stress test requires both downloaded model families and is ignored by default. Passing synthetic tests does not prove every query relevant, every client routed correctly, provider token savings, or exhaustive local conversation compatibility. C0/C1 auto-reuse, unmatched goal authority and unlinked historical revisions retain their documented limits.
+The ignored per-run `runtime/smoke-*` folders hold result.json and every tool reply as evidence. The release SHA256SUMS.txt and manifest.json bind the ZIP to its files and source commit.

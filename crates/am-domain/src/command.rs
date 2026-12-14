@@ -149,9 +149,12 @@ pub enum Command {
     /// `expected` があればCAS（今の値がJSONとして等しいときだけ書く）。
     SetState { key: String, value: serde_json::Value, expected: Option<serde_json::Value> },
     PostGoal(NewGoal),
-    EditGoal { id: String, title: Option<String>, basis_note: Option<String> },
+    /// `parent`：作業の札を、掲げた後で別の札の下へ移す（V6）。どの全体目標の作業かは、書いた側が決める。
+    EditGoal { id: String, title: Option<String>, basis_note: Option<String>, parent: Option<String> },
     CloseGoal { id: String, how: GoalClose, reason: Option<String>, utterance: Option<Utterance> },
     ProposeGoal(Proposal),
+    /// 候補（未確認）を片付ける（V6）。正式な札にならないまま残り続けた候補を、理由を残して下ろす。行は消さない。
+    ResolveProposal { id: String, reason: String },
     RecordConnection(ConnectionRecord),
     /// 会話の世代を進める（圧縮・clear）。焦点と保持版はdaemon側で捨てる。
     BumpConversation { conversation_id: String, client: String, session: String, source: String, bump: bool },
@@ -182,6 +185,7 @@ impl Command {
             Command::EditGoal { .. } => "edit_goal",
             Command::CloseGoal { .. } => "close_goal",
             Command::ProposeGoal(_) => "propose_goal",
+            Command::ResolveProposal { .. } => "resolve_proposal",
             Command::RecordConnection(_) => "record_connection",
             Command::BumpConversation { .. } => "bump_conversation",
             Command::RecordSearch(_) => "record_search",

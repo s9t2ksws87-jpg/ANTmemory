@@ -3,6 +3,10 @@
 //! 読取り専用の処理（v3の読込み、照合、検索・表示用の読取り）は別moduleに置き、
 //! 書込のSQLはこのfileにだけ書く。
 
+// 出力の言語の切替（V6）：pick!・tr!。
+#[macro_use]
+extern crate am_domain;
+
 mod schema;
 pub mod query;
 pub mod v3read;
@@ -23,15 +27,15 @@ pub use schema::SCHEMA_VERSION;
 pub enum StoreError {
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),
-    #[error("v4 DBが既にある: {0}")]
+    #[error("{}", tr!("v4 DBが既にある: {}", "v4 DB already exists: {}", .0))]
     AlreadyExists(String),
-    #[error("schema_versionが合わない: DB={found}, このbuild={expected}")]
+    #[error("{}", tr!("schema_versionが合わない: DB={}, このbuild={}", "schema_version mismatch: DB={}, this build={}", .found, .expected))]
     SchemaMismatch { found: i64, expected: i64 },
     #[error("{0}")]
     Precondition(String),
     #[error("CAS_CONFLICT key={key}\ncurrent={current}\nexpected={expected}")]
     CasConflict { key: String, current: String, expected: String },
-    #[error("v3の値を読めない: {0}")]
+    #[error("{}", tr!("v3の値を読めない: {}", "cannot read the v3 value: {}", .0))]
     BadLegacyValue(String),
 }
 
@@ -59,7 +63,7 @@ pub struct Store {
 }
 
 pub const V4_FROZEN: &str = "V4_FROZEN";
-const LEARNING_RULES_VERSION: &str = "2";
+const LEARNING_RULES_VERSION: &str = "3";
 
 pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -68,6 +72,13 @@ pub fn now() -> String {
 fn tune(conn: &Connection) -> Result<()> {
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
+    Ok(())
+}
+
+/// 表の構造を変えない派生索引。schemaの版は上げず、旧exeへの切戻しも妨げない。
+/// 取手のパスからの逆引き（同じ現物の記録・ファイルから誰がなぜ）を、取手が増えても全件走査にしない。
+fn derived_indexes(conn: &Connection) -> Result<()> {
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_anchors_path ON anchors(json_extract(anchor_json,'$.path'))")?;
     Ok(())
 }
 
@@ -86,6 +97,7 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         tune(&conn)?;
         conn.execute_batch(schema::SCHEMA)?;
+        derived_indexes(&conn)?;
         conn.execute(
             "INSERT INTO meta(key, value) VALUES ('schema_version', ?1), ('created_at', ?2), ('created_by_build', ?3)",
             params![SCHEMA_VERSION.to_string(), now(), build],
@@ -116,7 +128,7 @@ impl Store {
         while (2..SCHEMA_VERSION).contains(&found) && !read_only {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if path.parent().is_some_and(|p| p.join(V4_FROZEN).exists()) {
-                return pre("V4_FROZEN: 凍結中は検索索引も更新しない。thaw-v4後に開き直す");
+                return pre(pick!("V4_FROZEN: 凍結中は検索索引も更新しない。thaw-v4後に開き直す", "V4_FROZEN: the search index is not updated while frozen. Reopen after thaw-v4"));
             }
             // もう一つの接続が先に更新した場合は再実行しない。
             let current: i64 = tx
@@ -137,7 +149,7 @@ impl Store {
                     tx.execute("UPDATE meta SET value='4' WHERE key='schema_version'", [])?;
                 }
                 v if v == SCHEMA_VERSION => {}
-                v => return pre(format!("索引更新中にschema_versionが変わった: {v}")),
+                v => return pre(tr!("索引更新中にschema_versionが変わった: {v}", "schema_version changed while updating the index: {v}")),
             }
             tx.commit()?;
             found = conn
@@ -148,11 +160,14 @@ impl Store {
         if found != SCHEMA_VERSION {
             return Err(StoreError::SchemaMismatch { found, expected: SCHEMA_VERSION });
         }
+        if !read_only && !path.parent().is_some_and(|p| p.join(V4_FROZEN).exists()) {
+            derived_indexes(&conn)?;
+        }
         // 表の構造は同じ。旧版で記録した否定も効くよう、派生した学習集計だけを一度再計算する。
         if !read_only && query::meta(&conn, "learning_rules_version")?.as_deref() != Some(LEARNING_RULES_VERSION) {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if path.parent().is_some_and(|p| p.join(V4_FROZEN).exists()) {
-                return pre("V4_FROZEN: 凍結中は学習集計も更新しない");
+                return pre(pick!("V4_FROZEN: 凍結中は学習集計も更新しない", "V4_FROZEN: learning totals are not updated while frozen"));
             }
             if query::meta(&tx, "learning_rules_version")?.as_deref() != Some(LEARNING_RULES_VERSION) {
                 rebuild_learned(&tx, None)?;
@@ -174,7 +189,7 @@ impl Store {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // 書込のlockを取った後で確かめる。凍結の前に始まった書込は、凍結した側がlockを取る前に終わっている。
         if self.freeze_marker.as_ref().is_some_and(|m| m.exists()) {
-            return pre("V4_FROZEN: このworkspaceは切戻しのため凍結されている（書込を受け付けない）。`antmemory cutover thaw-v4` で解く");
+            return pre(pick!("V4_FROZEN: このworkspaceは切戻しのため凍結されている（書込を受け付けない）。`antmemory cutover thaw-v4` で解く", "V4_FROZEN: this workspace is frozen for a rollback (writes are refused). Unfreeze with `antmemory cutover thaw-v4`"));
         }
         let w = W { tx: &tx, cx, ts: now() };
         let applied = match cmd {
@@ -190,9 +205,10 @@ impl Store {
             Command::ExpireDue => w.expire_due()?,
             Command::SetState { key, value, expected } => w.set_state(&key, value, expected)?,
             Command::PostGoal(g) => w.post_goal(g)?,
-            Command::EditGoal { id, title, basis_note } => w.edit_goal(&id, title, basis_note)?,
+            Command::EditGoal { id, title, basis_note, parent } => w.edit_goal(&id, title, basis_note, parent)?,
             Command::CloseGoal { id, how, reason, utterance } => w.close_goal(&id, how, reason, utterance)?,
             Command::ProposeGoal(p) => w.propose_goal(p)?,
+            Command::ResolveProposal { id, reason } => w.resolve_proposal(&id, &reason)?,
             Command::RecordConnection(c) => w.record_connection(c)?,
             Command::BumpConversation { conversation_id, client, session, source, bump } => {
                 w.bump_conversation(&conversation_id, &client, &session, &source, bump)?
@@ -201,7 +217,7 @@ impl Store {
             Command::RecordRead(r) => w.record_read(r)?,
             Command::RecordUses(u) => w.record_uses(u, None)?,
             Command::ActivateModel { model_id } => {
-                if model_id.trim().is_empty() { return pre("model_idは空にできない"); }
+                if model_id.trim().is_empty() { return pre(pick!("model_idは空にできない", "model_id cannot be empty")); }
                 let old: Option<String> = tx.query_row("SELECT value FROM meta WHERE key='active_model_id'", [], |r| r.get(0)).optional()?;
                 if old.as_deref() == Some(&model_id) {
                     Applied { detail: json!({"unchanged": true}), ..Default::default() }
@@ -263,7 +279,7 @@ impl W<'_> {
 
     fn require_reason(&self, op: &str, reason: &str) -> Result<()> {
         if reason.trim().is_empty() {
-            return pre(format!("{op} には理由(reason)が必須です"));
+            return pre(tr!("{op} には理由(reason)が必須です", "{op} needs a reason"));
         }
         Ok(())
     }
@@ -301,13 +317,13 @@ impl W<'_> {
 
     fn insert_memory(&self, m: &NewMemory, reason: &str) -> Result<i64> {
         if m.topic.trim().is_empty() {
-            return pre("topic は必須です");
+            return pre(pick!("topic は必須です", "topic is required"));
         }
         if m.content.trim().is_empty() {
-            return pre("content は必須です");
+            return pre(pick!("content は必須です", "content is required"));
         }
         if !IMPORTANCE.contains(&m.importance.as_str()) {
-            return pre(format!("不正な重要度: {}", m.importance));
+            return pre(tr!("不正な重要度: {}", "invalid importance: {}", m.importance));
         }
         let tags_json = serde_json::to_string(&m.tags).expect("tags serialize");
         let hash = am_domain::content_hash(&m.topic, &tags_json, &m.content);
@@ -321,7 +337,7 @@ impl W<'_> {
             ],
         )?;
         if n == 0 {
-            return pre(format!("idが衝突した: {}（もう一度書いてください）", m.id));
+            return pre(tr!("idが衝突した: {}（もう一度書いてください）", "id collision: {} (write again)", m.id));
         }
         let seq = self.mem_event("created", &m.id, Some(reason), None, None)?;
         self.tx.execute(
@@ -343,7 +359,7 @@ impl W<'_> {
         // 書いた直後に期限を過ぎている極短TTLでも、activeのまま漏らさない（v3と同じ）。
         if let Some(exp) = &m.expires_at {
             if exp.as_str() <= self.ts.as_str() {
-                let s = self.mem_event("expired", &m.id, Some("TTL失効"), None, None)?;
+                let s = self.mem_event("expired", &m.id, Some(pick!("TTL失効", "TTL expired")), None, None)?;
                 self.set_status(&m.id, "expired", s)?;
             }
         }
@@ -392,17 +408,17 @@ impl W<'_> {
             let parent_tags: Option<String> =
                 self.tx.query_row("SELECT tags_json FROM memories WHERE id=?1", [&l.parent_id], |r| r.get(0)).optional()?;
             let Some(parent_tags) = parent_tags else {
-                return pre(format!("parent_id が見つかりません: {}", l.parent_id));
+                return pre(tr!("parent_id が見つかりません: {}", "parent_id not found: {}", l.parent_id));
             };
             let parent_is_unknown = parent_tags.contains("\"tk:unknown\"");
             if kind == MemoryKind::Hypothesis && !parent_is_unknown {
-                return pre(format!("hypothesis の parent_id は UNKNOWN である必要があります: {}", l.parent_id));
+                return pre(tr!("hypothesis の parent_id は UNKNOWN である必要があります: {}", "the parent_id of a hypothesis must be an UNKNOWN: {}", l.parent_id));
             }
             if l.resolves && !parent_is_unknown {
-                return pre(format!("resolves_unknown=true の parent_id は UNKNOWN である必要があります: {}", l.parent_id));
+                return pre(tr!("resolves_unknown=true の parent_id は UNKNOWN である必要があります: {}", "with resolves_unknown=true, parent_id must be an UNKNOWN: {}", l.parent_id));
             }
         } else if kind == MemoryKind::Hypothesis {
-            return pre("hypothesis には parent_id（対象UNKNOWN）が必須です");
+            return pre(pick!("hypothesis には parent_id（対象UNKNOWN）が必須です", "a hypothesis needs parent_id (the UNKNOWN it addresses)"));
         }
         let seq = self.insert_memory(&m, reason)?;
         if let Some(l) = &lineage {
@@ -412,7 +428,7 @@ impl W<'_> {
             if l.resolves {
                 let r = l.reason.clone().unwrap_or_else(|| format!("reobservation resolves UNKNOWN {}", l.parent_id));
                 self.relation(&m.id, &l.parent_id, "resolves", Some(&r))?;
-                let r = l.reason.clone().unwrap_or_else(|| "再観測によってUNKNOWNを解決".into());
+                let r = l.reason.clone().unwrap_or_else(|| pick!("再観測によってUNKNOWNを解決", "UNKNOWN resolved by re-observation").into());
                 self.mem_event("unknown_resolved", &l.parent_id, Some(&r), None, Some(&m.id))?;
             }
         }
@@ -431,13 +447,13 @@ impl W<'_> {
     ) -> Result<Applied> {
         self.require_reason("supersede_context", reason)?;
         let Some(status) = self.status(old_id)? else {
-            return pre(format!("置換対象が見つかりません: {old_id}"));
+            return pre(tr!("置換対象が見つかりません: {old_id}", "Record to replace not found: {old_id}"));
         };
         let successor = self.successor(old_id)?;
         if status != "active" || successor.is_some() {
-            return pre(format!(
-                "置換対象 {old_id} は active ではありません (status={status})"
-            ) + &successor.map(|s| format!("。後継 {s} を確認してください")).unwrap_or_default());
+            return pre(tr!(
+                "置換対象 {old_id} は active ではありません (status={status})", "Record to replace {old_id} is not active (status={status})"
+            ) + &successor.map(|s| tr!("。後継 {s} を確認してください", ". Check its successor {s}")).unwrap_or_default());
         }
         let seq = self.insert_memory(&m, &format!("supersedes {old_id}: {reason}"))?;
         self.relation(&m.id, old_id, "supersedes", Some(reason))?;
@@ -458,7 +474,7 @@ impl W<'_> {
     fn retract(&self, id: &str, reason: &str) -> Result<Applied> {
         self.require_reason("retract_context", reason)?;
         match self.status(id)?.as_deref() {
-            None => return pre(format!("対象が見つかりません: {id}")),
+            None => return pre(tr!("対象が見つかりません: {id}", "Record not found: {id}")),
             Some("retracted") => return Ok(applied(vec![], json!({ "unchanged": true }))),
             _ => {}
         }
@@ -470,14 +486,14 @@ impl W<'_> {
     fn restore(&self, id: &str, reason: &str) -> Result<Applied> {
         self.require_reason("restore_context", reason)?;
         let Some(prev) = self.status(id)? else {
-            return pre(format!("復帰対象が見つかりません: {id}"));
+            return pre(tr!("復帰対象が見つかりません: {id}", "Record to restore not found: {id}"));
         };
         if prev == "active" {
             return Ok(applied(vec![], json!({ "unchanged": true })));
         }
         if let Some(s) = self.successor(id)? {
-            return pre(format!(
-                "記録 {id} には後継 {s} があるため current へ復帰できません。旧版の本文は read_context で参照できます"
+            return pre(tr!(
+                "記録 {id} には後継 {s} があるため current へ復帰できません。旧版の本文は read_context で参照できます", "Record {id} has a successor {s}, so it cannot become current again. The old text can be read with read_context"
             ));
         }
         let mut seqs = vec![];
@@ -498,11 +514,11 @@ impl W<'_> {
     fn change_importance(&self, id: &str, importance: &str, reason: &str) -> Result<Applied> {
         self.require_reason("change_importance", reason)?;
         if !IMPORTANCE.contains(&importance) {
-            return pre(format!("不正な重要度: {importance}"));
+            return pre(tr!("不正な重要度: {importance}", "invalid importance: {importance}"));
         }
         let old: Option<String> =
             self.tx.query_row("SELECT importance FROM memory_state WHERE id=?1", [id], |r| r.get(0)).optional()?;
-        let Some(old) = old else { return pre(format!("対象が見つかりません: {id}")) };
+        let Some(old) = old else { return pre(tr!("対象が見つかりません: {id}", "Record not found: {id}")) };
         let seq = self.mem_event("importance_changed", id, Some(reason), Some(&old), Some(importance))?;
         self.tx.execute(
             "UPDATE memory_state SET importance=?2, updated_at=?3, updated_seq=?4 WHERE id=?1",
@@ -514,11 +530,11 @@ impl W<'_> {
     fn set_visibility(&self, id: &str, visibility: &str, reason: &str) -> Result<Applied> {
         self.require_reason("set_visibility", reason)?;
         if !VISIBILITY.contains(&visibility) {
-            return pre(format!("不正なvisibility: {visibility}"));
+            return pre(tr!("不正なvisibility: {visibility}", "invalid visibility: {visibility}"));
         }
         let old: Option<String> =
             self.tx.query_row("SELECT visibility FROM memory_state WHERE id=?1", [id], |r| r.get(0)).optional()?;
-        let Some(old) = old else { return pre(format!("対象が見つかりません: {id}")) };
+        let Some(old) = old else { return pre(tr!("対象が見つかりません: {id}", "Record not found: {id}")) };
         if old == visibility {
             return Ok(applied(vec![], json!({ "unchanged": true, "from": old, "to": visibility })));
         }
@@ -538,7 +554,7 @@ impl W<'_> {
             .collect::<std::result::Result<_, _>>()?;
         let mut seqs = vec![];
         for id in &due {
-            let s = self.mem_event("expired", id, Some("TTL失効"), None, None)?;
+            let s = self.mem_event("expired", id, Some(pick!("TTL失効", "TTL expired")), None, None)?;
             self.set_status(id, "expired", s)?;
             seqs.push(s);
         }
@@ -590,31 +606,31 @@ impl W<'_> {
     fn post_goal(&self, g: NewGoal) -> Result<Applied> {
         let title_len = g.title.chars().count();
         if g.title.trim().is_empty() || title_len > 24 {
-            return pre(format!("札の名前は1〜24字（今は{title_len}字）。切り詰めずに返すので、短くして掲げ直してください"));
+            return pre(tr!("札の名前は1〜24字（今は{title_len}字）。切り詰めずに返すので、短くして掲げ直してください", "A card name is 1–24 characters (now {title_len}). It is not cut for you; post it again with a shorter name"));
         }
         match g.kind.as_str() {
             "overall" => {
                 if g.parent.is_some() {
-                    return pre("全体目標は親を持てない");
+                    return pre(pick!("全体目標は親を持てない", "an overall goal cannot have a parent"));
                 }
                 if g.utterance.is_none() || !g.basis.iter().any(|b| matches!(b, Basis::Utterance { .. })) {
-                    return pre("全体目標には、照合済みのユーザー発言が必須");
+                    return pre(pick!("全体目標には、照合済みのユーザー発言が必須", "an overall goal needs verified user words"));
                 }
             }
             "work" => {
                 if let Some(p) = &g.parent {
                     match self.goal_row(p)? {
-                        None => return pre(format!("親の札が無い: {p}")),
+                        None => return pre(tr!("親の札が無い: {p}", "No such parent card: {p}")),
                         Some((_, state, _)) if state != "posted" => {
-                            return pre(format!("親の札 {p} は下ろされている（{state}）"))
+                            return pre(tr!("親の札 {p} は下ろされている（{state}）", "Parent card {p} is closed ({state})"))
                         }
                         _ => {}
                     }
                 } else if g.basis.is_empty() {
-                    return pre("最上位の作業目標には根拠（quote か note）が必須");
+                    return pre(pick!("最上位の作業目標には根拠（quote か note）が必須", "a top-level work goal needs a basis (quote or note)"));
                 }
             }
-            k => return pre(format!("不正なkind: {k}（overall / work）")),
+            k => return pre(tr!("不正なkind: {k}（overall / work）", "invalid kind: {k} (overall / work)")),
         }
         if let Some(u) = &g.utterance {
             self.insert_utterance(u)?;
@@ -640,23 +656,53 @@ impl W<'_> {
         Ok(applied(vec![seq], json!({ "id": g.id })))
     }
 
-    fn edit_goal(&self, id: &str, title: Option<String>, basis_note: Option<String>) -> Result<Applied> {
-        let Some((kind, state, _)) = self.goal_row(id)? else { return pre(format!("札が無い: {id}")) };
+    fn edit_goal(&self, id: &str, title: Option<String>, basis_note: Option<String>, parent: Option<String>) -> Result<Applied> {
+        let Some((kind, state, _)) = self.goal_row(id)? else { return pre(tr!("札が無い: {id}", "No such card: {id}")) };
         if state != "posted" {
-            return pre(format!("札 {id} は下ろされている（{state}）。下ろした札は編集しない"));
+            return pre(tr!("札 {id} は下ろされている（{state}）。下ろした札は編集しない", "Card {id} is closed ({state}). Closed cards are not edited"));
+        }
+        if let Some(p) = &parent {
+            if kind == "overall" {
+                return pre(pick!("全体目標は親を持てない", "an overall goal cannot have a parent"));
+            }
+            match self.goal_row(p)? {
+                None => return pre(tr!("親の札が無い: {p}", "No such parent card: {p}")),
+                Some((_, st, _)) if st != "posted" => return pre(tr!("親の札 {p} は下ろされている（{st}）", "Parent card {p} is closed ({st})")),
+                _ => {}
+            }
+            // 自分の下（子・孫）へは移さない（札の木が輪になる）。
+            let mut cur = Some(p.clone());
+            while let Some(c) = cur {
+                if c == id {
+                    return pre(tr!("札 {id} を自分の下の札 {p} へは移せない", "Card {id} cannot move under its own descendant {p}"));
+                }
+                cur = self.tx.query_row("SELECT parent FROM goals WHERE id=?1", [&c], |r| r.get::<_, Option<String>>(0)).optional()?.flatten();
+            }
         }
         if let Some(t) = &title {
             let n = t.chars().count();
             if t.trim().is_empty() || n > 24 {
-                return pre(format!("札の名前は1〜24字（今は{n}字）"));
+                return pre(tr!("札の名前は1〜24字（今は{n}字）", "A card name is 1–24 characters (now {n})"));
             }
             if kind == "overall" {
-                return pre("全体目標の名前は、照合した発言を根拠に掲げ直す（post_goal kind=overall）");
+                return pre(pick!("全体目標の名前は、照合した発言を根拠に掲げ直す（post_goal kind=overall）", "To rename an overall goal, post it again based on verified words (post_goal kind=overall)"));
             }
         }
-        let seq = self.event("goal_edited", Some(id), json!({ "title": title, "note": basis_note }))?;
+        let before: Option<String> = self.tx.query_row("SELECT parent FROM goals WHERE id=?1", [id], |r| r.get(0))?;
+        let seq = self.event("goal_edited", Some(id), json!({ "title": title, "note": basis_note, "parent": parent, "parent_before": parent.as_ref().map(|_| &before) }))?;
         if let Some(t) = &title {
             self.tx.execute("UPDATE goals SET title=?2, updated_seq=?3 WHERE id=?1", params![id, t, seq])?;
+        }
+        if let Some(p) = &parent {
+            // 根拠の先頭の「親」も今の親に揃える（前の親はイベントに残る）。
+            let cur: String = self.tx.query_row("SELECT basis_json FROM goals WHERE id=?1", [id], |r| r.get(0))?;
+            let mut basis: Vec<Basis> = serde_json::from_str(&cur).unwrap_or_default();
+            basis.retain(|b| !matches!(b, Basis::Parent { .. }));
+            basis.insert(0, Basis::Parent { goal_id: p.clone() });
+            self.tx.execute(
+                "UPDATE goals SET parent=?2, basis_json=?3, updated_seq=?4 WHERE id=?1",
+                params![id, p, serde_json::to_string(&basis).expect("basis"), seq],
+            )?;
         }
         if let Some(n) = &basis_note {
             let cur: String = self.tx.query_row("SELECT basis_json FROM goals WHERE id=?1", [id], |r| r.get(0))?;
@@ -671,23 +717,23 @@ impl W<'_> {
     }
 
     fn close_goal(&self, id: &str, how: GoalClose, reason: Option<String>, utterance: Option<Utterance>) -> Result<Applied> {
-        let Some((kind, state, _)) = self.goal_row(id)? else { return pre(format!("札が無い: {id}")) };
+        let Some((kind, state, _)) = self.goal_row(id)? else { return pre(tr!("札が無い: {id}", "No such card: {id}")) };
         if state != "posted" {
-            return pre(format!("札 {id} は既に下ろされている（{state}）"));
+            return pre(tr!("札 {id} は既に下ろされている（{state}）", "Card {id} is already closed ({state})"));
         }
         if kind == "overall" && utterance.is_none() {
-            return pre("全体目標を下ろすにも、照合済みのユーザー発言が必須");
+            return pre(pick!("全体目標を下ろすにも、照合済みのユーザー発言が必須", "closing an overall goal also needs verified user words"));
         }
         let (new_state, into) = match &how {
             GoalClose::Done => ("done", None),
             GoalClose::Dropped => ("dropped", None),
             GoalClose::Merged { into } => {
                 if into == id {
-                    return pre("自分自身へは統合できない");
+                    return pre(pick!("自分自身へは統合できない", "a card cannot be merged into itself"));
                 }
                 match self.goal_row(into)? {
-                    None => return pre(format!("統合先の札が無い: {into}")),
-                    Some((_, s, _)) if s != "posted" => return pre(format!("統合先 {into} は下ろされている（{s}）")),
+                    None => return pre(tr!("統合先の札が無い: {into}", "No such card to merge into: {into}")),
+                    Some((_, s, _)) if s != "posted" => return pre(tr!("統合先 {into} は下ろされている（{s}）", "Merge target {into} is closed ({s})")),
                     _ => {}
                 }
                 ("merged", Some(into.clone()))
@@ -724,6 +770,19 @@ impl W<'_> {
             params![p.id, p.action, p.goal_id, p.parent, p.title, p.quote, p.reason, self.cx.actor, self.cx.conn_id, self.ts],
         )?;
         Ok(applied(vec![seq], json!({ "id": p.id })))
+    }
+
+    fn resolve_proposal(&self, id: &str, reason: &str) -> Result<Applied> {
+        let open: Option<i64> = self
+            .tx
+            .query_row("SELECT count(*) FROM goal_proposals WHERE id=?1 AND resolved_seq IS NULL", [id], |r| r.get(0))
+            .optional()?;
+        if open.unwrap_or(0) == 0 {
+            return pre(tr!("片付ける候補が無い（無いか、もう片付いている）: {id}", "No proposal to settle (missing or already settled): {id}"));
+        }
+        let seq = self.event("goal_proposal_resolved", Some(id), json!({ "reason": reason }))?;
+        self.tx.execute("UPDATE goal_proposals SET resolved_seq=?2 WHERE id=?1", params![id, seq])?;
+        Ok(applied(vec![seq], json!({ "id": id })))
     }
 
     fn record_connection(&self, c: am_domain::ConnectionRecord) -> Result<Applied> {
@@ -795,7 +854,7 @@ impl W<'_> {
             let exists: Option<String> =
                 self.tx.query_row("SELECT id FROM memories WHERE id=?1", [&u.memory_id], |r| r.get(0)).optional()?;
             if exists.is_none() {
-                skipped.push(json!({ "id": u.memory_id, "reason": "記憶が無い" }));
+                skipped.push(json!({ "id": u.memory_id, "reason": pick!("記憶が無い", "no such record") }));
                 continue;
             }
             self.tx.execute(
@@ -821,9 +880,9 @@ impl W<'_> {
         let cur_hash: Option<String> =
             self.tx.query_row("SELECT content_hash FROM memories WHERE id=?1", [id], |r| r.get(0)).optional()?;
         let why = if active.as_deref() != Some(model_id) {
-            Some(format!("model_idが今のものと違う（active={active:?}）"))
+            Some(tr!("model_idが今のものと違う（active={active:?}）", "model_id differs from the current one (active={active:?})"))
         } else if cur_hash.as_deref() != Some(hash) {
-            Some("content_hashが記憶と合わない".to_string())
+            Some(pick!("content_hashが記憶と合わない", "content_hash does not match the record").to_string())
         } else {
             None
         };
@@ -839,17 +898,38 @@ impl W<'_> {
     }
 
     fn anchor_observations(&self, obs: Vec<AnchorObservation>) -> Result<Applied> {
-        let seq = self.event("anchor_observed", None, json!({ "count": obs.len() }))?;
+        // 同じ結果は一日一回。状態変化は当日でも残す。詳細照合の結果を
+        // 場所だけの再表示で失ったことにはしない。移行時の古い時刻も保持する。
+        let mut seq = None;
+        let mut count = 0;
+        // 旧schemaとも互換の派生索引。観測が増えても毎回全履歴を走査しない。
+        self.tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_anchor_observations_handle ON anchor_observations(memory_id,ord)")?;
         let mut ins = self.tx.prepare_cached(
             "INSERT INTO anchor_observations(memory_id, ord, observed_at, status, detail_json, seq)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
         for o in &obs {
-            let detail = serde_json::to_string(&o.status).expect("AnchorStatus is always serializable");
+            let mut value = serde_json::to_value(&o.status).expect("AnchorStatus serializes");
+            if let Some(comparison) = &o.comparison { value["comparison"] = json!(comparison); }
+            let last: Option<(String, String)> = self.tx.query_row(
+                "SELECT observed_at,detail_json FROM anchor_observations WHERE memory_id=?1 AND ord=?2 ORDER BY rowid DESC LIMIT 1",
+                params![o.memory_id, o.ord], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional()?;
+            if let Some((at, old)) = last {
+                let mut old: serde_json::Value = serde_json::from_str(&old).map_err(|e| StoreError::BadLegacyValue(e.to_string()))?;
+                if o.comparison.is_none() { if let Some(obj) = old.as_object_mut() { obj.remove("comparison"); } }
+                if at.get(..10) == o.observed_at.get(..10) && old == value { continue; }
+            }
+            let event = match seq {
+                Some(s) => s,
+                None => { let s = self.event("anchor_observed", None, json!({ "requested": obs.len() }))?; seq = Some(s); s }
+            };
+            let detail = value.to_string();
             // 外部キーで、存在しない取手への観測はここで失敗する。
-            ins.execute(params![o.memory_id, o.ord, o.observed_at, status_name(&o.status), detail, seq])?;
+            ins.execute(params![o.memory_id, o.ord, o.observed_at, status_name(&o.status), detail, event])?;
+            count += 1;
         }
-        Ok(Applied { command: "", event_seqs: vec![seq], counts: vec![("anchor_observations", obs.len())], detail: json!({}) })
+        Ok(Applied { command: "", event_seqs: seq.into_iter().collect(), counts: vec![("anchor_observations", count)], detail: json!({}) })
     }
 }
 
@@ -857,7 +937,7 @@ impl W<'_> {
 /// (記憶, 語, 種類) ごとの合計を持つ。種類は useful（役に立った）と recall（検索から選んで読まれた）。
 /// 数え方は §6.4 と同じ：会話（scope）ごとに正の重みは最大の1回、goal_done は足し、否定は引く。
 fn learned_class(kind: &str) -> &'static str {
-    if kind == "recalled" { "recall" } else { "useful" }
+    if matches!(kind, "recalled" | "reformulated") { "recall" } else { "useful" }
 }
 
 fn bump_learned(c: &Connection, memory: &str, term: &str, scope: &str, kind: &str, w: f64, at: &str) -> Result<()> {
@@ -945,10 +1025,10 @@ fn import_v3(w: &W, b: V3Batch, late: bool) -> Result<Applied> {
     let imported: Option<String> =
         tx.query_row("SELECT value FROM meta WHERE key='imported_from'", [], |r| r.get(0)).optional()?;
     if !late && (existing > 0 || imported.is_some()) {
-        return pre("ImportV3 は空のv4 DBにだけ行える");
+        return pre(pick!("ImportV3 は空のv4 DBにだけ行える", "ImportV3 works only on an empty v4 DB"));
     }
     if late && imported.is_none() {
-        return pre("ImportV3Late は、v3から取り込んだv4 DBにだけ行える");
+        return pre(pick!("ImportV3Late は、v3から取り込んだv4 DBにだけ行える", "ImportV3Late works only on a v4 DB imported from v3"));
     }
     let known: std::collections::HashSet<String> = if late {
         tx.prepare("SELECT id FROM memories")?.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?

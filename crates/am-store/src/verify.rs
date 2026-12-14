@@ -136,7 +136,7 @@ pub fn verify(v3: &Connection, v4: &Connection) -> Result<VerifyReport> {
                 ))
             });
             match got {
-                Err(rusqlite::Error::QueryReturnedNoRows) => rep.miss(format!("memory {id}: v4に無い")),
+                Err(rusqlite::Error::QueryReturnedNoRows) => rep.miss(tr!("memory {id}: v4に無い", "memory {id}: not in v4")),
                 Err(e) => return Err(e.into()),
                 Ok((t4, a4, g4, i4, c4, cr4, ex4, h4, e4)) => {
                     let mut diffs = Vec::new();
@@ -171,7 +171,7 @@ pub fn verify(v3: &Connection, v4: &Connection) -> Result<VerifyReport> {
                 .map(Some)
                 .or_else(|e| if matches!(e, rusqlite::Error::QueryReturnedNoRows) { Ok(None) } else { Err(e) })?;
             if got.as_deref() != Some(v.as_str()) {
-                rep.miss(format!("state {k}: 値が違う"));
+                rep.miss(tr!("state {k}: 値が違う", "state {k}: value differs"));
             }
         }
     }

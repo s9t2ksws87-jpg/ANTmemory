@@ -36,6 +36,8 @@ jobs:
         run: cargo build --release --locked -p am-cli
       - name: MCP smoke and public 2.x migration
         run: python scripts/smoke_mcp.py --migration
+      - name: MCP smoke in English
+        run: python scripts/smoke_mcp.py --lang en
       - name: Compatibility launcher syntax
         run: node --check bin/ant-memory.mjs
       - name: Lockfile unchanged

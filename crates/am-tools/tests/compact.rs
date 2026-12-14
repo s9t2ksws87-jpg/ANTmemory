@@ -239,5 +239,5 @@ fn large_state_listing_is_bounded_but_get_state_is_lossless() {
     run(&mut w, &mut s, "set_state", json!({"key":"work.current","value":raw}));
     let listed = run(&mut w, &mut s, "list_state", json!({}));
     assert!(estimate_tokens(&listed) <= 1000 && listed.contains("work.current") && !listed.contains(&raw));
-    assert_eq!(run(&mut w, &mut s, "get_state", json!({"key":"work.current"})), raw);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&run(&mut w, &mut s, "get_state", json!({"key":"work.current"}))).unwrap(), json!(raw));
 }

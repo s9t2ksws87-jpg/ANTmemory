@@ -110,7 +110,7 @@ pub fn capture(root: &Path, anchor: &Anchor, head: Option<&str>, index_blob: Opt
     let bytes = match std::fs::read(&full) {
         Ok(b) => b,
         Err(e) => {
-            return Some(Capture { note: Some(format!("記録時に読めなかった: {e}")), commit: head.map(String::from), ..Default::default() })
+            return Some(Capture { note: Some(tr!("記録時に読めなかった: {e}", "could not read it when recording: {e}")), commit: head.map(String::from), ..Default::default() })
         }
     };
     let blob = git_blob_sha(&bytes);
@@ -120,7 +120,7 @@ pub fn capture(root: &Path, anchor: &Anchor, head: Option<&str>, index_blob: Opt
         span(&text, loc).map(|(_, s)| span_fingerprint(&s))
     });
     let note = match (locator, &span_fp) {
-        (Some(_), None) => Some("locatorの位置をファイルの中に見つけられなかった".into()),
+        (Some(_), None) => Some(pick!("locatorの位置をファイルの中に見つけられなかった", "the locator position was not found in the file").into()),
         _ => None,
     };
     Some(Capture { blob: Some(blob), commit: head.map(String::from), dirty, span_fp, note })
