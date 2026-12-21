@@ -4,7 +4,7 @@ The 6.0.0 source is the development tree tagged v6.0.0 (development commit 7153e
 
 ## What was run (Windows 11 x64, 2026-12-15)
 
-- `cargo test --workspace --release --locked`: 204 passed, 1 ignored (the model-family stress test that needs both downloaded models), 0 failed.
+- `cargo test --workspace --release --locked`: 204 passed, 1 ignored (the model-family stress test that needs both downloaded models), 0 failed. The source has 210 `#[test]` attributes; five are compiled only off Windows (four in `crates/am-cli/src/ipc.rs` on Unix install names and sockets, one in `crates/am-anchor/src/proc.rs` on a grandchild process), so Windows lists 205 (`cargo test … -- --list`, rechecked 2026-12-22).
 - `cargo clippy --workspace --all-targets --release --locked -- -D warnings`: no warnings.
 - The same tests with `TMP`/`TEMP` set to an 8.3 short-name folder (as on GitHub's Windows runners): 204 passed. Before the 8.3 fix, two tests failed this way.
 - Source layout, Japanese: `python scripts/smoke_mcp.py --migration --upgrade-from <4.0.0 antmemory.exe>`: 34 checks passed.

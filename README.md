@@ -17,7 +17,7 @@ ANTmemory was built for, and used every day in, one real project: a game made by
 - **The way back grows with use:** 3,061 search words were learned from what agents searched for and then used; 1,111 of them never appear in the record itself.
 - **A newcomer finds its feet fast:** ChatGPT entered the room for the first time as a new client. It got the overall goal and everyone's open work before calling a tool. A one-line search then picked up another agent's latest report, with the files to check.
 
-This is a field report from one user, not a controlled comparison. Details, limits and the SQL to count your own room: [In real use](docs/FIELD_REPORT.md).
+This is a field report from one user, not a controlled comparison. Details, limits and the SQL to count your own room: [In real use](docs/FIELD_REPORT.md). An outside reading of the source, with what holds and what does not: [Agent Memory Atlas](https://neoneye.github.io/agent-memory-atlas/systems/antmemory/).
 
 ## Windows x64 quick start
 

@@ -30,8 +30,8 @@ Counted on 2026-12-15 (JST) from the live store of that project's room, opened r
 What the numbers show:
 
 - **Agents read each other.** Of the reads whose reader is known, about half cross from one agent to another. A Codex session picks up what Claude Code wrote, Antigravity reads Claude Code's research notes, and so on. The same share (53%) was found in an independent count of 14 rooms on 2026-12-12.
-- **The way to a record grows with use.** A record can be found later by words its writer never used, because the search words that led an agent to it, and the work that followed, are learned. Recall ("I opened it") and usefulness ("I used it in my work") are learned separately; a later "not relevant" takes the learned word back.
-- **Goals stay with the user.** Agents post and close their own work cards freely. An overall goal needs the user's own words, checked against the conversation log; when the check fails, the change waits as a proposal instead of being applied or dropped. Finishing every child card does not close the parent.
+- **The way to a record grows with use.** A record can be found later by words its writer never used, because the search words that led an agent to it, and the work that followed, are learned. Recall ("I opened it") and usefulness ("I used it in my work") are learned separately. Within one conversation the strongest signal counts; across conversations they add up. A later "not relevant" subtracts in the conversation of that search, so a word learned in several other conversations can stay.
+- **Overall goals need the user's words.** Agents post and close their own work cards freely. Posting or closing an overall goal needs a quote of at least eight characters found in the user's conversation log (Claude Code, Codex or Antigravity, last 45 days); closing needs a different utterance from the one used to post. The check proves that the words were said, where and when, not that they mean the goal. When it fails, the change is kept as a proposal. Any agent, including the one that proposed it, can later settle a proposal with a reason, so this is not an independent human review. Finishing every child card does not close the parent.
 
 ## 2. A new agent enters the room
 
@@ -55,6 +55,13 @@ From the same review (ChatGPT's count of the session logs, 2026-12-14; not re-co
 
 ## 4. Limits
 
+- **One outside reading so far.** [Agent Memory Atlas](https://neoneye.github.io/agent-memory-atlas/systems/antmemory/) read the source at `dbc9a7c` (2026-12-18). It confirmed the mechanisms described here and marked `trust_state`, `audit_log` and `negative_eval`. It withheld four marks:
+  - `human_review`: the proposing agent can settle its own proposal.
+  - `scope_enforced`: the boundary is one database per workspace.
+  - `bitemporal`: a record has one time.
+  - `tombstone`: a retraction is per record, so the same text can be written again.
+
+  It was a static reading: nothing was built or run, and the counts on this page could not be recomputed.
 - **No control group.** Nothing here compares the same work with and without ANTmemory. Better models arrived during the same weeks. The counts show that the room is used, not how much it improves the work.
 - **One user, one main project.** Other rooms of the same user (14 counted on 2026-12-12: 4,047 records, 3,932 searches, 1,217 reads) show similar use, but they are the same person's projects.
 - **Reads with no known reader.** 255 reads in this room (and 587 across all rooms in the 2026-12-12 count) have a connection id with no matching connection row, so the reader is unknown. The cause has not been traced. The cross-agent share above counts only reads with a known reader.
