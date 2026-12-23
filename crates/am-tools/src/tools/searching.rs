@@ -226,17 +226,49 @@ pub(super) fn search_context(ws: &mut Workspace, s: &mut Session, a: &A) -> R {
         }
     }
 
+    // 問いの語が部屋に無いことを先に言う（V7）。部屋は書かれた物しか知らないので、次に見る所も添える。
+    let quoted = |w: &[String]| w.iter().take(6).map(|w| tr!("「{}」", "\"{}\"", short(w, 30))).collect::<Vec<_>>().join(pick!("", ", "));
+    let nothing = if ranked.nothing {
+        let mut t = tr!("この部屋の記録に{}は出てこない。部屋は書かれた物しか知らない。ファイルと git も見る。", "No record in this room mentions {}. The room only knows what was written in it; check the files and git too.", quoted(&ranked.absent));
+        let near = query::views(ws.conn(), &ranked.near.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>()).map_err(err)?;
+        let lines: Vec<String> = ranked
+            .near
+            .iter()
+            .filter_map(|(id, word)| near.get(id).map(|v| (v, word)))
+            .map(|(v, word)| {
+                let why = word.as_ref().map(|w| tr!("（「{w}」）", " (\"{w}\")")).unwrap_or_default();
+                format!("- `{}` {} {}{why}", v.id, date(v), short(&v.topic, 60))
+            })
+            .collect();
+        if !lines.is_empty() {
+            let head = if ranked.near.iter().any(|(_, w)| w.is_some()) {
+                pick!("語の一部が出てくる記録（関係は未確認）:", "Records that mention part of the words (not checked):")
+            } else {
+                pick!("意味が近いかもしれない記録（語は一致しない・未確認）:", "Records that may be close in meaning (no word matches; not checked):")
+            };
+            t.push_str(&format!("\n{head}\n{}", lines.join("\n")));
+        }
+        Some(t)
+    } else {
+        None
+    };
+    let absent_note = match (&nothing, ranked.absent.is_empty()) {
+        (Some(t), _) if !entries.is_empty() => format!("\n\n({t})"),
+        (None, false) => tr!("\n\n(この部屋の記録に出てこない語: {})", "\n\n(Words no record in this room mentions: {})", quoted(&ranked.absent)),
+        _ => String::new(),
+    };
+    let status = absent_note + &status;
+
     let heading = if full { pick!("保存記録（Raw）", "Saved records (Raw)").to_string() } else { prefix().to_string() };
     let footer = goals::summary(ws, s).map_err(err)?;
-    // C2（会話と文脈世代が分かる）で、同じ世代に同じ末尾を出していれば繰り返さない（V6）。
-    // 末尾は部屋の見出しと入口で、案内を会話に入れないclientのために毎回付けていた（goals::summary）。
-    // 実利用の部屋の Claude Code の会話（2026-12-01〜14、74件）は検索が中央値4回・90%で10回で、同じ1行（約95token）を払い直していた。
-    // 圧縮・clear で世代が変わる（`Session::sync_generation`）か、作業先・札・貼り紙が変わって行が変われば、また出す。
-    let repeat = level == Level::C2 && !fresh && s.footer_shown.as_deref() == Some(footer.as_str());
+    // 同じ末尾を出していれば繰り返さない（V6はC2だけ）。末尾は部屋の見出しと入口で、案内を会話に入れないclientのために付けている。
+    // V7で3つのモデル（codex・antigravity・hermes、どれもC0）に使わせると、3つとも「検索のたびに同じ行が付くのが余計」と挙げた。
+    // 入室（show_board）・圧縮・clear、作業先・札・貼り紙の変化で行が変われば、また出す。
+    let repeat = !fresh && s.footer_shown.as_deref() == Some(footer.as_str());
     let slogans = if budget >= 300 && !footer.is_empty() && !repeat { format!("\n\n{footer}") } else { String::new() };
     let join = |sel: &[&Entry], partial: usize, past: &str| {
         let body = if entries.is_empty() {
-            "No matching chunks found.".to_string()
+            nothing.clone().unwrap_or_else(|| "No matching chunks found.".to_string())
         } else {
             sel.iter().map(|e| e.block.clone()).collect::<Vec<_>>().join("\n\n---\n\n")
         };
@@ -342,7 +374,7 @@ pub(super) fn search_context(ws: &mut Workspace, s: &mut Session, a: &A) -> R {
             let _shown = section.commit(s);
         }
     }
-    if level == Level::C2 && !slogans.is_empty() && text.contains(&slogans) {
+    if !slogans.is_empty() && text.contains(&slogans) {
         s.footer_shown = Some(footer);
     }
     if level == Level::C2 {

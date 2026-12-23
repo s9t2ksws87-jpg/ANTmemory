@@ -72,7 +72,8 @@ fn another_agent_sees_cards_pins_and_notes_on_entering() {
     assert!(!codex_init["result"]["instructions"].as_str().unwrap().contains("仕事部屋「project」の今"));
     let board = codex.handle_line(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"show_board","arguments":{}}}).to_string()).unwrap();
     assert!(board.contains(&pin) && board.contains(&note), "{board}");
-    // 案内に板がないclientにも、検索の末尾で部屋の見出しと入口が届く。
+    // 案内に板がなく、show_board も呼ばずに探し始めたclientにも、検索の末尾で部屋の見出しと入口が届く。
+    let mut codex = Conn { ws: w.clone(), session: Session::new("c-codex2", "codex", "t") };
     let found = codex.handle_line(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_context","arguments":{"query":"検索の順位","search_mode":"bm25"}}}).to_string()).unwrap();
     assert!(found.contains("貼り紙1件・部屋の今は show_board"), "{found}");
     // 貼り紙は最近のメモに重ねない。
@@ -84,6 +85,8 @@ fn another_agent_sees_cards_pins_and_notes_on_entering() {
     let mut w = w.lock().unwrap();
     let fixed = run(&mut w, &mut claude, "correct_context", json!({"id": pin, "content": "target を消した。ビルドは終わった。", "reason": "状況が変わった"}));
     let fixed = fixed.split('`').filter(|x| x.len() == 10 && x.chars().all(|c| c.is_ascii_hexdigit())).find(|x| *x != pin).unwrap().to_string();
+    // 自分の作業先の印は、会話の分かる接続で出る（分からない接続の show_board は入室として扱い、作業先を外す。V7）。
+    claude.conversation = Some(("claude-code".into(), "c".into()));
     let board = run(&mut w, &mut claude, "show_board", json!({}));
     assert!(board.contains("ビルドは終わった") && !board.contains("次のビルドは時間がかかる"), "{board}");
     assert!(board.contains("◀自分の作業先"), "{board}");

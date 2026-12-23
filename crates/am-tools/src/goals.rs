@@ -87,7 +87,9 @@ impl Tree {
     pub fn roots_by_activity(&mut self, moves: &HashMap<String, String>) {
         let mut roots = self.children.remove(&None).unwrap_or_default();
         let last: HashMap<usize, String> = roots.iter().map(|i| (*i, self.subtree_last(&self.goals[*i].id, moves))).collect();
-        roots.sort_by(|a, b| last[b].cmp(&last[a]).then(self.goals[*b].posted_at.cmp(&self.goals[*a].posted_at)));
+        // 全体目標を先に、その後に親の無い作業の札（V7。俯瞰と目の前の物を混ぜない）。
+        let work = |i: &usize| self.goals[*i].kind != "overall";
+        roots.sort_by(|a, b| work(a).cmp(&work(b)).then(last[b].cmp(&last[a])).then(self.goals[*b].posted_at.cmp(&self.goals[*a].posted_at)));
         self.children.insert(None, roots);
     }
 
@@ -162,6 +164,15 @@ impl Tree {
     }
 }
 
+/// 全体目標の根拠になったユーザーの言葉（照合した引用）。題はAgentが付けるので、並べて人がずれに気づけるようにする（V7）。
+pub fn said(g: &GoalRow, chars: usize) -> Option<String> {
+    let quote = g.basis.iter().find_map(|b| match b {
+        am_domain::Basis::Utterance { quote, .. } => Some(quote),
+        _ => None,
+    })?;
+    Some(tr!("「{}」", "\"{}\"", crate::render::short(&crate::utter::norm(quote), chars)))
+}
+
 pub fn state_mark(g: &GoalRow) -> String {
     match g.state.as_str() {
         "done" => pick!("✓完了", "✓done").into(),
@@ -186,6 +197,9 @@ fn line(t: &Tree, g: &GoalRow, depth: usize, focus: Option<&str>, change: Option
     let closed = kids.iter().filter(|k| k.state != "posted").count();
     if closed > 0 && g.state == "posted" {
         s.push_str(&tr!(" (下ろした子{closed})", " ({closed} children closed)"));
+    }
+    if let Some(q) = (g.kind == "overall" && g.state == "posted").then(|| said(g, 40)).flatten() {
+        s.push_str(&format!(" ← {q}"));
     }
     if focus == Some(g.id.as_str()) {
         s.push_str(pick!(" ◀焦点", " ◀ focus"));

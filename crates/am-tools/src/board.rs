@@ -47,12 +47,13 @@ fn render_board(ws: &Workspace, focus: Option<&str>, max_chars: usize, live: boo
     let moves = crate::goals::last_moves(ws)?;
     let overalls = tree.overall_by_activity(&moves);
     let shown = if wide { OVERALLS_WIDE } else { OVERALLS };
+    let said = |g: &query::GoalRow| if wide { crate::goals::said(g, 40).map(|q| format!(" ← {q}")).unwrap_or_default() } else { String::new() };
     let overall = match overalls.as_slice() {
         [] => pick!("全体目標: 未設定", "Overall goal: not set").to_string(),
-        [(g, _)] => tr!("全体目標: {} {}", "Overall goal: {} {}", g.id, g.title),
+        [(g, _)] => tr!("全体目標: {} {}{}", "Overall goal: {} {}{}", g.id, g.title, said(g)),
         all => {
             let mut l = vec![tr!("全体目標（配下が最近動いた順。掲示{}件）:", "Overall goals (most recently active first; {} posted):", all.len())];
-            l.extend(all.iter().take(shown).map(|(g, t)| tr!("- {} {}（最後の動き {}）", "- {} {} (last activity {})", g.id, g.title, ago(t))));
+            l.extend(all.iter().take(shown).map(|(g, t)| tr!("- {} {}（最後の動き {}）{}", "- {} {} (last activity {}){}", g.id, g.title, ago(t), said(g))));
             if all.len() > shown {
                 l.push(tr!("- ほか{}件（show_goals）", "- more: {} (show_goals)", all.len() - shown));
             }
@@ -150,6 +151,56 @@ fn render_board(ws: &Workspace, focus: Option<&str>, max_chars: usize, live: boo
     if dropped {
         out.push(pick!("（続きは show_board）", "(more: show_board)").into());
     }
+    Ok(out.join("\n"))
+}
+
+/// 圧縮の直後に渡す、この会話の続き（V7）。Agentは何も呼ばなくてよい。
+///
+/// 圧縮の後、clientが会話へ入れ直す案内の板は、接続した時の写しのまま古い。Claude Code の長い会話で板が戻った350回のうち
+/// 290回が前と一字一句同じで、古さは中央値6.1時間・最大69.7時間だった（2026-12-23）。しかも板は部屋全体の写しで、
+/// 要約から落ちた「この会話がどの札で、何を書いた所か」は載っていない。
+/// 出すのは記録の写しだけ：この会話が掲げた札、この会話が書いた記録、その間にほかの会話が書いた記録。
+pub fn resume(ws: &Workspace, conversation: &str) -> am_store::Result<String> {
+    let conn = ws.conn();
+    let mut out = vec![tr!(
+        "## 仕事部屋「{}」：圧縮の後の続き（今の写し。前に受け取った板は古い）",
+        "## Work room \"{}\": picking up after compaction (as of now; the board you received earlier is old)",
+        ws.slug
+    )];
+    let list = |sql: &str, limit: i64| -> am_store::Result<Vec<String>> {
+        let mut st = conn.prepare_cached(sql)?;
+        let ids = st.query_map(rusqlite::params![conversation, limit], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        Ok(ids)
+    };
+    let cards = list("SELECT id FROM goals WHERE posted_conversation=?1 AND state='posted' ORDER BY posted_at DESC LIMIT ?2", 4)?;
+    if !cards.is_empty() {
+        let tree = Tree::load(ws)?;
+        out.push(pick!("この会話が掲げた札（掲示中）:", "Cards this conversation posted (still up):").into());
+        for g in tree.goals.iter().filter(|g| cards.contains(&g.id)) {
+            let last = match query::goal_links(conn, &g.id)?.last() {
+                Some((id, t)) => tr!("最後の報告 `{id}` {}", "last report `{id}` {}", ago(t)),
+                None => pick!("報告なし", "no report").to_string(),
+            };
+            out.push(tr!("- {} {}（{last}）", "- {} {} ({last})", g.id, short(&g.title, 60)));
+        }
+    }
+    const ACTIVE: &str = "SELECT m.id FROM memories m JOIN memory_state s ON s.id=m.id WHERE s.status='active' AND s.visibility IN ('hot','warm')";
+    let mut notes = |head: &str, ids: Vec<String>, who: bool| -> am_store::Result<()> {
+        let views = query::views(conn, &ids)?;
+        if !ids.is_empty() {
+            out.push(head.into());
+        }
+        out.extend(ids.iter().filter_map(|id| views.get(id)).map(|v| {
+            let by = if who { format!("{} ", v.author) } else { String::new() };
+            format!("- {} {by}{} `{}`", ago(&v.created), short(&one_line(&v.topic, &v.content), 70), v.id)
+        }));
+        Ok(())
+    };
+    let own = list(&format!("{ACTIVE} AND m.author_conversation=?1 ORDER BY m.created_at DESC LIMIT ?2"), 4)?;
+    let others = list(&format!("{ACTIVE} AND m.author_conversation IS NOT ?1 ORDER BY m.created_at DESC LIMIT ?2"), 3)?;
+    notes(pick!("この会話が書いた記録（新しい順）:", "Records this conversation wrote (newest first):"), own, false)?;
+    notes(pick!("ほかの会話の最近の記録:", "Recent records from other conversations:"), others, true)?;
+    out.push(pick!("要約に無い決定や理由は read_context(id) で読める。", "Decisions and reasons missing from the summary: read_context(id).").into());
     Ok(out.join("\n"))
 }
 

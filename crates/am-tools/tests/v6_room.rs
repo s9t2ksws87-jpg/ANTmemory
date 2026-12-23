@@ -53,7 +53,7 @@ fn home_with_log() -> std::path::PathBuf {
         let line = |t: &str| json!({ "type": "user", "sessionId": "S6", "cwd": "ws", "message": { "role": "user", "content": t } }).to_string();
         std::fs::write(
             proj.join("S6.jsonl"),
-            [line("古い全体目標をまず作りたい"), line("二つめの全体目標も作りたい"), line("展示の準備を最優先で進めたい"), line("三つの全体目標の最後を作りたい")].join("\n"),
+            [line("古い全体目標をまず作りたい"), line("二つめの全体目標も作りたい"), line("全体目標として展示の準備を最優先で進めたい"), line("三つの全体目標の最後を作りたい")].join("\n"),
         )
         .unwrap();
         std::env::set_var("USERPROFILE", &home);
@@ -76,7 +76,7 @@ fn board_lists_overall_goals_by_recent_activity() {
     let dir = tempfile::tempdir().unwrap();
     let mut w = talk_room(dir.path());
     let mut s = author_session();
-    for (title, quote) in [("古い目標", "古い全体目標をまず作りたい"), ("二つめ", "二つめの全体目標も作りたい"), ("展示", "展示の準備を最優先で進めたい")] {
+    for (title, quote) in [("古い目標", "古い全体目標をまず作りたい"), ("二つめ", "二つめの全体目標も作りたい"), ("展示", "全体目標として展示の準備を最優先で進めたい")] {
         let p = run(&mut w, &mut s, "post_goal", json!({ "kind": "overall", "title": title, "quote": quote, "parent": "none" }));
         assert!(p.contains("札を掲げた"), "{p}");
         sleep(Duration::from_millis(5));
@@ -98,7 +98,7 @@ fn board_lists_overall_goals_by_recent_activity() {
     assert!(entry.contains("- g3 展示") && entry.contains("- ほか1件（show_goals）") && !entry.contains("- g2 二つめ"), "{entry}");
 
     // 検索の末尾の見出しも、最近動いた全体目標と残りの数。
-    let found = run(&mut w, &mut s, "search_context", json!({ "query": "古い目標の続き", "search_mode": "bm25" }));
+    let found = run(&mut w, &mut Session::new("c-search", "codex", "t"), "search_context", json!({ "query": "古い目標の続き", "search_mode": "bm25" }));
     assert!(found.contains("全体: g1 古い目標 ほか2件"), "{found}");
 
     // 札の一覧も、最近動いた最上位の札から。
@@ -106,39 +106,14 @@ fn board_lists_overall_goals_by_recent_activity() {
     assert!(goals.starts_with("- g1 古い目標（全体）"), "{goals}");
 }
 
+/// V7から新しい候補は作らない。V6までに残った候補は、今まで通り片付けられる。
 #[test]
-fn proposals_are_not_duplicated_and_can_be_settled() {
+fn leftover_proposals_can_still_be_settled() {
     let dir = tempfile::tempdir().unwrap();
     let mut w = talk_room(dir.path());
     let mut s = author_session();
-
-    // 引用の無い全体目標を同じ名前で2回 → 候補は1つ。
-    let a = run(&mut w, &mut s, "post_goal", json!({ "kind": "overall", "title": "引用の無い目標" }));
-    assert!(a.contains("候補（未確認）p1"), "{a}");
-    let b = run(&mut w, &mut s, "post_goal", json!({ "kind": "overall", "title": "引用の無い目標" }));
-    assert!(b.contains("p1 が既にある") && !b.contains("p2"), "{b}");
-
-    // 会話ログに無い引用を2回 → 候補は1つ。
-    let a = run(&mut w, &mut s, "post_goal", json!({ "kind": "overall", "title": "見つからない", "quote": "この発言は会話ログに無い" }));
-    assert!(a.contains("候補（未確認）p2"), "{a}");
-    let b = run(&mut w, &mut s, "post_goal", json!({ "kind": "overall", "title": "見つからない2", "quote": "この発言は会話ログに無い" }));
-    assert!(b.contains("p2 が既にある"), "{b}");
-
-    // 長く引いて照合できず、短く引き直して掲げた → 長い方の候補が片付く（p7 と g260 の型）。
-    let long = run(&mut w, &mut s, "post_goal", json!({ "kind": "overall", "title": "展示", "quote": "展示の準備を最優先で進めたい。全部そろえるよ" }));
-    assert!(long.contains("候補（未確認）p3"), "{long}");
-    let posted = run(&mut w, &mut s, "post_goal", json!({ "kind": "overall", "title": "展示の準備", "quote": "展示の準備を最優先で進めたい", "parent": "none" }));
-    assert!(posted.contains("札を掲げた: g1") && posted.contains("同じ発言の候補 p3 を片付けた"), "{posted}");
-
-    // 終わりを言った発言の無い「下ろす候補」も、重ねて作らない。何の候補かは札の名前と理由で読める。
-    let c1 = run(&mut w, &mut s, "close_goal", json!({ "id": "g1" }));
-    assert!(c1.contains("「下ろす候補」p4"), "{c1}");
-    let c2 = run(&mut w, &mut s, "close_goal", json!({ "id": "g1" }));
-    assert!(c2.contains("p4 が既にある"), "{c2}");
-    let list = run(&mut w, &mut s, "show_goals", json!({}));
-    assert!(list.contains("- 下ろす候補（未確認）: p4 g1 展示の準備（claude-code） ← 引用なし（終わりを言ったユーザー発言の引用（quote）が無い"), "{list}");
-    assert!(!list.contains("p3") && !list.contains("引用「」"), "{list}");
-    assert!(list.contains("close_goal(id=\"p…\", reason=…)"), "{list}");
+    let p = am_domain::Proposal { id: "p1".into(), action: "post".into(), goal_id: None, parent: None, title: Some("試し".into()), quote: String::new(), reason: Some("引用なし".into()) };
+    let _r = w.apply(&s.apply_ctx(), am_domain::Command::ProposeGoal(p)).unwrap();
 
     // 要らなくなった候補を理由つきで片付ける。行は残り、一覧から消える。
     let done = run(&mut w, &mut s, "close_goal", json!({ "id": "p1", "reason": "引用の無い試しだった" }));
@@ -216,7 +191,7 @@ fn a_card_posted_without_a_parent_can_be_moved_under_an_overall_goal() {
     let dir = tempfile::tempdir().unwrap();
     let mut w = talk_room(dir.path());
     let mut s = author_session();
-    run(&mut w, &mut s, "post_goal", json!({ "kind": "overall", "title": "展示", "quote": "展示の準備を最優先で進めたい", "parent": "none" }));
+    run(&mut w, &mut s, "post_goal", json!({ "kind": "overall", "title": "展示", "quote": "全体目標として展示の準備を最優先で進めたい", "parent": "none" }));
     run(&mut w, &mut s, "show_goals", json!({ "id": "none", "enter": true }));
     // 作業先なしで掲げた作業の札は親なし。そう返し、後から親を付ける入口と最近動いた全体目標を出す。
     let posted = run(&mut w, &mut s, "post_goal", json!({ "title": "ポスター", "note": "A2を二枚" }));
@@ -248,10 +223,10 @@ fn leftover_proposals_from_v5_are_marked_for_cleanup() {
     let dir = tempfile::tempdir().unwrap();
     let mut w = talk_room(dir.path());
     let mut s = author_session();
-    run(&mut w, &mut s, "post_goal", json!({ "kind": "overall", "title": "展示の準備", "quote": "展示の準備を最優先で進めたい", "parent": "none" }));
+    run(&mut w, &mut s, "post_goal", json!({ "kind": "overall", "title": "展示の準備", "quote": "全体目標として展示の準備を最優先で進めたい", "parent": "none" }));
     // V5が残した形を、命令で直接作る（V6の post_goal はもう重ねて作らない）。
     let cx = s.apply_ctx();
-    for (id, quote) in [("p1", "展示の準備を最優先で進めたい。全部そろえるよ"), ("p2", "この発言は会話ログに無い"), ("p3", "この発言は会話ログに無い")] {
+    for (id, quote) in [("p1", "全体目標として展示の準備を最優先で進めたい。全部そろえるよ"), ("p2", "この発言は会話ログに無い"), ("p3", "この発言は会話ログに無い")] {
         let p = am_domain::Proposal {
             id: id.into(),
             action: "post".into(),
@@ -363,9 +338,8 @@ fn search_footer_is_not_repeated_in_one_conversation_generation() {
     bump(&mut w, true);
     let after = run(&mut w, &mut s, "search_context", q.clone());
     assert!(after.contains("全体: "), "{after}");
-    // 会話の分からない接続（C0）は毎回出す。
+    // 会話の分からない接続（C0）でも、同じ行は一度だけ（V7。v7_entry.rs）。
     let mut c0 = Session::new("c-c0", "claude-code", "t");
-    for _ in 0..2 {
-        assert!(run(&mut w, &mut c0, "search_context", q.clone()).contains("全体: "));
-    }
+    assert!(run(&mut w, &mut c0, "search_context", q.clone()).contains("全体: "));
+    assert!(!run(&mut w, &mut c0, "search_context", q.clone()).contains("全体: "));
 }

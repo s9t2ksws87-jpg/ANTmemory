@@ -70,6 +70,25 @@ pub fn prepare_context(ws: &mut Workspace, ev: &HookEvent) -> Result<Option<Stri
     Ok(Some(token))
 }
 
+/// 圧縮の直後に会話へ足す文。圧縮1回につき1度だけ返す。
+///
+/// - claude-code：圧縮の直後に届く `SessionStart`（compact）の返事に付ける。
+/// - codex：`PostCompact` の返事は会話に入らないので、その後に最初に届くhook（道具の前後・次の発言）の返事に付ける。
+///   設定も信頼済みのhookも変えない。
+pub fn resume_text(ws: &mut Workspace, ev: &HookEvent) -> Option<String> {
+    let conv = format!("{}:{}", ev.client, ev.session_id);
+    match (ev.client.as_str(), ev.event.as_str()) {
+        ("claude-code", "SessionStart") if ev.source.as_deref() == Some("compact") => {}
+        ("codex", "PostCompact") => {
+            ws.resume_due.insert(conv);
+            return None;
+        }
+        ("codex", _) if ws.resume_due.remove(&conv) => {}
+        _ => return None,
+    }
+    crate::board::resume(ws, &conv).ok()
+}
+
 pub fn memory_tool(name: &str) -> Option<String> {
     let name = ["mcp__ant-memory__", "mcp__ant_memory__", "mcp_ant_memory_", "mcp_ant-memory_"]
         .iter()
@@ -118,6 +137,7 @@ pub fn bind_context(ws: &mut Workspace, s: &mut crate::ctx::Session, tool: &str,
         s.focus_checked = false;
         s.held = None;
         s.memory_held.clear();
+        s.footer_shown = None;
         s.preverified = None;
     }
     Ok(())
@@ -172,6 +192,11 @@ pub fn apply(ws: &mut Workspace, ev: &HookEvent, build: &str) -> Result<String, 
     let mut note = format!("{} gen={}", ev.event, r.detail["gen"]);
     if bump {
         ws.touched.remove(&conv);
+        if ev.source.as_deref() == Some("clear") {
+            if let Some(gen) = r.detail["gen"].as_i64() {
+                ws.cleared.insert(conv.clone(), gen);
+            }
+        }
     }
     if ev.event != "PostToolUse" {
         return Ok(note);

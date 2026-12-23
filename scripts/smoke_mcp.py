@@ -141,7 +141,30 @@ try:
     selected=ref(found)
     check('complete Raw',a.tool('read_context',id=selected).endswith(raw))
     check('partial Raw',L('部分Raw','partial Raw') in a.tool('read_context',id=selected,start=0,length=30))
+    absent=a.tool('search_context',query='zebrafish aquarium',search_mode='bm25')
+    check('a topic no record mentions is reported as absent',L('出てこない','No record in this room mentions') in absent and original not in absent)
+    request=a.tool('post_goal',kind='overall',title='One request',quote='Please fix the parser today',parent='none')
+    check('a request quoted as an overall goal becomes a work card',L('作業の札として掲げた','as a work card') in request and 'p1' not in a.tool('list_context',candidates=True))
+    a.tool('close_goal',id=goal(request))
     a.close()
+    # After compaction the hook hands the conversation its own card and note back, and later notes stay with the card.
+    conversation=uuid.uuid4().hex
+    c=MCP('conversation',env={**ENV,'ANT_MEMORY_CLIENT':'claude-code','CLAUDE_CODE_SESSION_ID':conversation})
+    def hook(event,**kw):
+        p=subprocess.run([str(EXE),'hook'],cwd=PROJECT,env=ENV,creationflags=FLAGS,capture_output=True,text=True,encoding='utf-8',timeout=30,
+                         input=json.dumps({'session_id':conversation,'cwd':str(PROJECT),'hook_event_name':event,**kw}))
+        assert p.returncode==0,p.stderr
+        (RUN/f'hook-{event}-{kw.get("source","")}.txt').write_text(p.stdout,encoding='utf-8')
+        return p.stdout
+    hook('SessionStart',source='startup')
+    card=goal(c.tool('post_goal',title='Long work',parent='none'))
+    note=mid(c.tool('write_context',content='Halfway through the long work'))
+    resumed=hook('SessionStart',source='compact')
+    check('compaction hands back the card and the note',card in resumed and note in resumed and 'additionalContext' in resumed)
+    if EN:check('English: the continuation has no Japanese',not CJK.search(json.loads(resumed)['hookSpecificOutput']['additionalContext'].replace(raw.split('\n')[0],'')))  # record text is never translated
+    check('notes after compaction stay with the card',card in c.tool('write_context',content='Finished the long work'))
+    c.tool('close_goal',id=card)
+    c.close()
     b=MCP('reconnected')
     b.tool('read_context',id=selected)
     check('search reference learns across reconnection',original in b.tool('search_context',query='quartzmemory',search_mode='bm25'))

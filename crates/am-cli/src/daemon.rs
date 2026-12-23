@@ -139,8 +139,15 @@ impl Daemon {
     }
 }
 
+/// 起動の途中で親を失い、動かないまま残ったshimを待つ長さ。これより新しい物は、まだ起動の途中かもしれない。
+const NEVER_STARTED_AFTER: Duration = Duration::from_secs(600);
+
 /// 設備の注意は定期点検ごとに置き換える。ログは変化した時だけ残す。
 fn refresh_facility(d: &Daemon) {
+    let cleared = crate::parent::clear_never_started(&d.layout.antmemory_root.join("runtime").join("bin"), NEVER_STARTED_AFTER);
+    if cleared > 0 {
+        d.log(&tr!("一度も動かないまま親を失ったshim {cleared}個を終わらせた", "ended {cleared} shims that lost their parent before they ever ran"));
+    }
     let found = crate::maintain::facility(&d.layout.antmemory_root);
     if let Ok(mut current) = d.facility.lock() {
         if current.is_empty() != found.is_empty() {
@@ -197,6 +204,12 @@ fn maintenance(d: &Daemon) {
             )),
             Ok(_) => {}
             Err(e) => d.log(&format!("checkpoint failed slug={slug}: {e}")),
+        }
+        // 統計だけは書き手の接続で更新する（統計は接続ごとに読まれるので、別の接続で直しても検索は速くならない）。
+        // 記録2,229件の部屋で約0.03秒。
+        let ws = d.workspaces.lock().ok().and_then(|m| m.get(&slug).cloned());
+        if let Some(Err(e)) = ws.map(|w| lock_ws(&w).store.refresh_statistics()) {
+            d.log(&format!("statistics deferred slug={slug}: {e}"));
         }
     }
     let path = ipc::daemon_log(&d.layout);
@@ -356,7 +369,7 @@ fn handle(d: Arc<Daemon>, stream: Stream) {
         Some("hook") => {
             let r = hook(&d, &v);
             let reply = match r {
-                Ok((note, context)) => serde_json::json!({ "am": "hook_ok", "ok": true, "note": note, "context": context }),
+                Ok(o) => serde_json::json!({ "am": "hook_ok", "ok": true, "note": o.note, "context": o.context, "resume": o.resume }),
                 Err(note) => serde_json::json!({ "am": "hook_ok", "ok": false, "note": note }),
             };
             ipc::send_line(&mut send, &reply).ok();
@@ -548,15 +561,25 @@ fn reply_err(reason: &str) -> HelloReply {
     }
 }
 
-fn hook(d: &Daemon, v: &serde_json::Value) -> Result<(String, Option<String>), String> {
+struct HookOutcome {
+    note: String,
+    /// この1回の呼出しの識別（PreToolUse）。
+    context: Option<String>,
+    /// 圧縮の直後に会話へ足す文（SessionStart）。
+    resume: Option<String>,
+}
+
+fn hook(d: &Daemon, v: &serde_json::Value) -> Result<HookOutcome, String> {
     let r: Resolved = serde_json::from_value(v.get("workspace").cloned().unwrap_or_default()).map_err(|e| e.to_string())?;
     let ev: am_tools::hooks::HookEvent = serde_json::from_value(v.get("event").cloned().unwrap_or_default()).map_err(|e| e.to_string())?;
     let ws = d.workspace(&r)?;
     let mut g = lock_ws(&ws);
     let note = am_tools::hooks::apply(&mut g, &ev, &ipc::build_id())?;
     let context = am_tools::hooks::prepare_context(&mut g, &ev)?;
-    d.log(&format!("hook {} slug={} {note}", ev.session_id, r.slug));
-    Ok((note, context))
+    let resume = am_tools::hooks::resume_text(&mut g, &ev);
+    drop(g);
+    d.log(&format!("hook {} slug={} {note}{}", ev.session_id, r.slug, resume.as_ref().map(|t| format!(" resume={}字", t.chars().count())).unwrap_or_default())); // 照合
+    Ok(HookOutcome { note, context, resume })
 }
 
 pub fn run() -> anyhow::Result<()> {

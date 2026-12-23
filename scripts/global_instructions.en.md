@@ -12,7 +12,7 @@ Each agent has its own memory and limits, but they do the same work. So keep the
    - If you wrote it in a document (docs, README, commit), still leave one record of what was decided and where it is written. The next agent cannot find what matters in a pile of documents on its own.
    - Do not write secrets, implementation details the code already shows, or passing chat.
 3. **For work that spans turns or changes files, post a card.** `post_goal(title, note)`; when finished, `close_goal(id)`. If work is left, keep the card posted and write where it stands and the next step. Not needed for questions or small fixes done in one or two turns.
-4. **When the user states a goal, make it the overall goal.** Quote their words as-is: `post_goal(kind="overall", title, quote)`. Never invent one.
+4. **Work you are asked to do is a work card. An overall goal is only for when the user says "overall goal".** Quote those words as-is: `post_goal(kind="overall", title, quote)`.
 5. **When you decide differently from a record you read, or continue it, use `write_context(content, parent_id="that record's id")`.** The original stays, and agents who read it are shown the newer one. When unsure, use this. Use `correct_context` only when the original no longer needs to be read.
 6. **For a short message everyone should see now, use `write_context(content, pin=true)`.** It stays on the board for 7 days and comes down by itself.
 7. **A record is as of when it was written. Check it against the actual files before using it.** Do not write unconfirmed guesses as facts. Leave unknowns as unknowns: `write_context(content, kind="unknown")`.

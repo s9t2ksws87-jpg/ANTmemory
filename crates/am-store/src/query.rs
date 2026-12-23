@@ -593,6 +593,13 @@ pub fn goals(conn: &Connection) -> Result<Vec<GoalRow>> {
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
+/// この会話が掲げた札。
+pub fn posted_in_conversation(conn: &Connection, conversation: Option<&str>) -> Result<Vec<String>> {
+    let mut st = conn.prepare_cached("SELECT id FROM goals WHERE posted_conversation=?1")?;
+    let rows = st.query_map([conversation], |r| r.get(0))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
 pub fn next_goal_number(conn: &Connection) -> Result<i64> {
     let n: i64 = conn.query_row("SELECT COALESCE(MAX(CAST(substr(id, 2) AS INTEGER)), 0) FROM goals WHERE id GLOB 'g[0-9]*'", [], |r| r.get(0))?;
     Ok(n + 1)

@@ -96,10 +96,10 @@ fn observe_inner(ws: &mut Workspace, a: &StoredAnchor) -> Seen {
                 AnchorStatus::Moved { to, .. } => tr!("[移動 → {to}]", "[moved → {to}]"),
                 AnchorStatus::SameContentAt { paths, .. } => tr!("[同じ内容がここに: {}]", "[same content at: {}]", paths.join(", ")),
                 AnchorStatus::RecoverableFromGit { commit, path } => {
-                    tr!("[現物なし → git show {}:{}]", "[missing → git show {}:{}]", short(commit), path)
+                    tr!("[この場所に無い → git show {}:{}]", "[not found here → git show {}:{}]", short(commit), path)
                 }
                 AnchorStatus::Missing { .. } => {
-                    if ws.resolver().is_some_and(|r| r.is_git()) { pick!("[現物なし]", "[missing]").into() } else { pick!("[現物なし・旧版なし]", "[missing; no old version]").into() }
+                    if ws.resolver().is_some_and(|r| r.is_git()) { pick!("[この場所に無い]", "[not found here]").into() } else { pick!("[この場所に無い・旧版なし]", "[not found here; no old version]").into() }
                 }
                 AnchorStatus::NotChecked { reason } => tr!("[未照合: {reason}]", "[not checked: {reason}]"),
             };
@@ -198,7 +198,8 @@ pub fn short_line(ws: &mut Workspace, anchors: &[StoredAnchor], max: usize) -> O
         let s = match &status {
             Some(AnchorStatus::Moved { to, .. }) => tr!("{to}{loc}（移動先）", "{to}{loc} (moved here)"),
             Some(AnchorStatus::SameContentAt { paths, .. }) => tr!("{}{loc}（同じ内容）", "{}{loc} (same content)", paths.first().cloned().unwrap_or_default()),
-            Some(AnchorStatus::RecoverableFromGit { .. }) | Some(AnchorStatus::Missing { .. }) => tr!("{path}{loc}（今は無い）", "{path}{loc} (gone now)"),
+            // 見たのは「この場所に無い」ことだけ。消えたとは言わない（V7を使わせた3つのモデルが、消えたのか見えないだけなのかと迷った）。
+            Some(AnchorStatus::RecoverableFromGit { .. }) | Some(AnchorStatus::Missing { .. }) => tr!("{path}{loc}（この場所に無い）", "{path}{loc} (not found here)"),
             None | Some(AnchorStatus::NotChecked { .. }) => tr!("{path}{loc}（場所は未照合）", "{path}{loc} (location not checked)"),
             _ => format!("{path}{loc}"),
         };

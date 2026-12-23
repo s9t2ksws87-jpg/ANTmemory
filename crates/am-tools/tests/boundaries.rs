@@ -230,7 +230,7 @@ fn overall_goal_cannot_be_closed_with_its_posting_quote() {
     let line = |t: &str| json!({ "type": "user", "sessionId": "S3", "cwd": "ws", "message": { "role": "user", "content": t } }).to_string();
     std::fs::write(
         proj.join("S3.jsonl"),
-        [line("前の徒競走の企画はやめにしたい"), line("徒競走のゲームを作りたい"), line("徒競走のゲームはもう終わりにしよう")].join("\n"),
+        [line("前の全体目標の企画はやめにしたい"), line("全体目標は徒競走のゲームを作ること"), line("この曲はもう終わりにしよう"), line("全体目標の徒競走はもう終わりにしよう")].join("\n"),
     )
     .unwrap();
     // このtestだけがホームを差し替える（他のtestは会話ログを読まない）。
@@ -239,34 +239,37 @@ fn overall_goal_cannot_be_closed_with_its_posting_quote() {
     let (_d, mut w) = ws();
     let mut s = conv_session("S3");
     s.cwd = Some("ws".into());
-    let p = text(&mut w, &mut s, "post_goal", json!({ "kind": "overall", "title": "徒競走ゲーム", "quote": "徒競走のゲームを作りたい" }));
+    let p = text(&mut w, &mut s, "post_goal", json!({ "kind": "overall", "title": "徒競走ゲーム", "quote": "全体目標は徒競走のゲームを作ること" }));
     assert!(p.contains("札を掲げた: g1") && p.contains("発言の存在と出所まで"), "{p}");
-    // 掲げたときと同じ発言や、引用なしでは下ろさない。ただしエラーで止めず「下ろす候補」にする。
-    let r = text(&mut w, &mut s, "close_goal", json!({ "id": "g1", "quote": "徒競走のゲームを作りたい" }));
-    assert!(r.contains("下ろす候補") && r.contains("掲げたときの発言と同じ"), "{r}");
+    // 掲げたときと同じ発言や、引用なしでは下ろさない。ただしエラーで止めず、掲げたまま先へ進めるようにする。候補は作らない（V7）。
+    let r = text(&mut w, &mut s, "close_goal", json!({ "id": "g1", "quote": "全体目標は徒競走のゲームを作ること" }));
+    assert!(r.contains("掲げたまま") && r.contains("掲げたときの発言と同じ"), "{r}");
     let r = text(&mut w, &mut s, "close_goal", json!({ "id": "g1" }));
-    assert!(r.contains("下ろす候補"), "{r}");
+    assert!(r.contains("掲げたまま") && r.contains("「g1は終わり」"), "{r}");
+    // 目の前の作業を終える発言では、全体目標は下りない（V7）。
+    let r = text(&mut w, &mut s, "close_goal", json!({ "id": "g1", "quote": "この曲はもう終わりにしよう" }));
+    assert!(r.contains("掲げたまま") && r.contains("札の番号 g1 も「全体目標」も出てこない"), "{r}");
     let board = text(&mut w, &mut s, "show_goals", json!({}));
-    assert!(board.contains("g1 徒競走ゲーム") && board.contains("下ろす候補（未確認）"), "{board}");
+    assert!(board.contains("g1 徒競走ゲーム") && !board.contains("候補"), "{board}");
     // どの発言にも含まれ得る短い引用では照合しない。
     let r = text(&mut w, &mut s, "close_goal", json!({ "id": "g1", "quote": "終わりにしよう" }));
-    assert!(r.contains("下ろす候補") && r.contains("短すぎる"), "{r}");
+    assert!(r.contains("掲げたまま") && r.contains("短すぎる"), "{r}");
     // 掲げる前の発言では下ろさない（会話ログの行の順で確かめる）。
-    let r = text(&mut w, &mut s, "close_goal", json!({ "id": "g1", "quote": "企画はやめにしたい" }));
-    assert!(r.contains("下ろす候補") && r.contains("掲げる前のもの"), "{r}");
-    let ok = text(&mut w, &mut s, "close_goal", json!({ "id": "g1", "quote": "もう終わりにしよう" }));
+    let r = text(&mut w, &mut s, "close_goal", json!({ "id": "g1", "quote": "前の全体目標の企画はやめにしたい" }));
+    assert!(r.contains("掲げたまま") && r.contains("掲げる前のもの"), "{r}");
+    let ok = text(&mut w, &mut s, "close_goal", json!({ "id": "g1", "quote": "全体目標の徒競走はもう終わりにしよう" }));
     assert!(ok.contains("札を下ろした: g1"), "{ok}");
     // 同じ終了発言に複数の目標を含めることはできる（発言の意図は呼んだ側が確認する）。
-    let p = text(&mut w, &mut s, "post_goal", json!({ "kind": "overall", "title": "徒競走ゲーム2", "quote": "徒競走のゲームを作りたい" }));
+    let p = text(&mut w, &mut s, "post_goal", json!({ "kind": "overall", "title": "徒競走ゲーム2", "quote": "全体目標は徒競走のゲームを作ること" }));
     assert!(p.contains("札を掲げた: g2"), "{p}");
     // MCPの接続を通すときは、workspaceのlockの外で照合した結果を使い、呼出しの後に残さない。
     let mut log = std::fs::read_to_string(proj.join("S3.jsonl")).unwrap();
     log.push('\n');
-    log.push_str(&line("走り幅跳びに移るので徒競走2も終わり"));
+    log.push_str(&line("走り幅跳びに移るのでg2も終わりでいいよ"));
     std::fs::write(proj.join("S3.jsonl"), &log).unwrap();
     let mut conn = am_tools::mcp::Conn { ws: std::sync::Arc::new(std::sync::Mutex::new(w)), session: s };
     let req = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": { "name": "close_goal", "arguments": { "id": "g2", "quote": "徒競走2も終わり" } } });
+        "params": { "name": "close_goal", "arguments": { "id": "g2", "quote": "g2も終わりでいいよ" } } });
     let out = conn.handle_line(&req.to_string()).unwrap();
     assert!(out.contains("札を下ろした: g2"), "{out}");
     assert!(conn.session.preverified.is_none());
@@ -299,7 +302,7 @@ fn overall_goal_cannot_be_closed_with_its_posting_quote() {
     }
 
     // 呼出し元Claudeに古い一致があっても、別clientにある掲示後の正当な発言まで探す。
-    let posted = mcp_text(&mut conn, "post_goal", json!({ "kind": "overall", "title": "共有機能", "quote": "徒競走のゲームを作りたい" }));
+    let posted = mcp_text(&mut conn, "post_goal", json!({ "kind": "overall", "title": "共有機能", "quote": "全体目標は徒競走のゲームを作ること" }));
     assert!(posted.contains("札を掲げた: g5"), "{posted}");
     let closing_quote = "共有している全体目標の作業は完了です";
     log.push('\n');
@@ -347,12 +350,13 @@ fn easy_write_and_recall_by_search_words() {
     let id = r.split('`').nth(1).unwrap().to_string();
     let read = text(&mut w, &mut s, "read_context", json!({ "id": id, "verbose": true }));
     assert!(read.contains("**記録時:**"), "記録時の環境が自動で付く: {read}");
-    // 「こんにゃく」は本文に無い。接地で当たったものを選んで読むと、その語でも思い出せる。
+    // 「こんにゃく」はこの記録の本文に無い。接地で当たったものを選んで読むと、その語でも思い出せる。
+    // 別の記録の本文にはある語なので、順位は動かさず別枠に題だけ出す（V7。どこにも無い語の場合は v7_search.rs）。
     let first = text(&mut w, &mut s, "search_context", json!({ "query": "こんにゃく 段差 接地" }));
     assert!(first.contains(&id), "{first}");
     let _ = text(&mut w, &mut s, "read_context", json!({ "id": id }));
     let again = text(&mut w, &mut s, "search_context", json!({ "query": "こんにゃく" }));
-    assert!(again.contains(&id) && again.contains("前にこの語"), "検索由来タグで思い出す: {again}");
+    assert!(again.contains(&id) && again.contains("以前この問いで開かれた記憶"), "検索由来タグで思い出す: {again}");
     let read = text(&mut w, &mut s, "read_context", json!({ "id": id, "verbose": true }));
     assert!(read.contains("**思い出す語:**") && read.contains("#こんにゃく"), "{read}");
     // 何度読んでも、同じ会話では強さが増え続けない。
@@ -378,9 +382,9 @@ fn goals_are_forgiving() {
     assert!(r.contains("札を掲げた: g1") && r.contains("24字に丸めた"), "{r}");
     let g = am_store::query::goals(w.conn()).unwrap();
     assert_eq!(g[0].title.chars().count(), 24);
-    // 引用の無い全体目標はエラーにせず候補に留める。
+    // 引用の無い全体目標はエラーにせず、作業の札にする（V7）。
     let r = text(&mut w, &mut s, "post_goal", json!({ "kind": "overall", "title": "全体" }));
-    assert!(r.contains("候補（未確認）"), "{r}");
+    assert!(r.contains("作業の札として掲げた"), "{r}");
     // v3の慣習の set_state("goal.current") も書ける（正式な全体目標にはしない）。
     let r = text(&mut w, &mut s, "set_state", json!({ "key": "goal.current", "value": { "final_goal": "x" } }));
     assert!(r.contains("written") && !r.contains("共有state"), "{r}");
@@ -573,7 +577,7 @@ fn old_split_anchor_is_reobserved_without_rewriting_history_or_inventing_a_finge
     let shown = text(&mut w, &mut s, "read_context", json!({"id":"dddddddddd"}));
     assert!(shown.contains("[現物あり]") && !shown.contains("[同一]"), "{shown}");
     let found = text(&mut w, &mut s, "search_context", json!({"query":"既存","tags":["old-anchor"],"search_mode":"bm25"}));
-    assert!(found.contains("**現物:** doc/既存 記録.md") && !found.contains("今は無い"), "{found}");
+    assert!(found.contains("**現物:** doc/既存 記録.md") && !found.contains("この場所に無い"), "{found}");
     let stored = am_store::query::anchors_of(w.conn(), "dddddddddd").unwrap();
     assert_eq!(stored[0].anchor, anchor);
     assert_eq!(stored[0].segment, raw);

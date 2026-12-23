@@ -28,13 +28,15 @@ pub const FOLDED: &[(&str, &str)] = &[
 pub(super) const QUIET_ARGS: &[&str] = &[
     "importance", "reason", "source_ref", "via", "min_score", "search_mode", "known_revisions", "fresh", "goal", "limit", "detail",
     "include_resolved", "include_history", "clear_ttl", "revision", "full",
+    // 役に立ったか・無関係かの申告（V7で一覧から外した）。作者「AIエージェントが検索や書き込みを行うだけで完結し、
+    // それ以外のすべてをANTmemory側で受け持つ」。渡されれば今まで通り記録する。
+    "used", "verdict", "not_relevant",
 ];
 
 pub fn list() -> Value {
     let strs = json!({ "type": "array", "items": { "type": "string" } });
     let anchors = json!({ "type": "array", "items": { "type": "string" },
         "description": pick!("現物のパス（doc/a.md#見出し、src/x.rs:L10-L30）", "Paths of the actual files (doc/a.md#heading, src/x.rs:L10-L30)") });
-    let used = json!({ "type": "array", "items": { "type": "string" }, "description": pick!("読んで役立った記録のid（最大5件）", "Ids of records that helped (up to 5)") });
     let budget = json!({ "type": "integer", "minimum": 100, "description": pick!("応答の概算token上限", "Approximate token limit of the reply") });
     let tools = vec![
         json!({ "name": "show_board",
@@ -52,7 +54,6 @@ pub fn list() -> Value {
                 "include_history": { "type": "boolean", "description": pick!("置き換え・撤回済みも含める", "Include replaced and retracted records") },
                 "include_hidden": { "type": "boolean", "description": pick!("cold/archiveも含める", "Include cold/archive records") },
                 "full_content": { "type": "boolean", "description": pick!("抜粋でなく全文", "Full text instead of excerpts") },
-                "not_relevant": { "type": "array", "items": { "type": "string" }, "description": pick!("この問いに無関係だった記録のid", "Ids of records that were not relevant to this query") },
                 "token_budget": { "type": "integer", "minimum": 50, "description": pick!("応答の概算token上限", "Approximate token limit of the reply") },
                 "verbose": { "type": "boolean" }
             }), &["query"]) }),
@@ -63,8 +64,7 @@ pub fn list() -> Value {
                 "history": { "type": "boolean" }, "verbose": { "type": "boolean" },
                 "start": { "type": "integer", "minimum": 0 }, "length": { "type": "integer", "minimum": 1 }, "around": { "type": "integer", "minimum": 0 },
                 "token_budget": budget.clone(),
-                "anchor_offset": { "type": "integer", "minimum": 0 }, "anchor_limit": { "type": "integer", "minimum": 1, "maximum": 50 },
-                "verdict": { "type": "string", "enum": ["useful", "not_relevant"], "description": pick!("この問いに役立った / 無関係だった", "Useful for / not relevant to this query") }
+                "anchor_offset": { "type": "integer", "minimum": 0 }, "anchor_limit": { "type": "integer", "minimum": 1, "maximum": 50 }
             }), &["id"]) }),
         json!({ "name": "list_context",
             "description": "List records newest first with short previews and continuation. unknowns=true lists open questions with their follow-ups; candidates=true lists ordinary notes that may hold an open question (not confirmed).",
@@ -75,13 +75,13 @@ pub fn list() -> Value {
             "inputSchema": schema(json!({
                 "content": { "type": "string" }, "topic": { "type": "string" }, "tags": strs.clone(),
                 "parent_id": { "type": "string" }, "kind": { "type": "string", "enum": ["unknown", "hypothesis", "observation"] }, "resolves_unknown": { "type": "boolean" },
-                "pin": { "type": "boolean" }, "anchors": anchors.clone(), "ttl_days": { "type": "number", "exclusiveMinimum": 0 }, "used": used.clone()
+                "pin": { "type": "boolean" }, "anchors": anchors.clone(), "ttl_days": { "type": "number", "exclusiveMinimum": 0 }
             }), &["content"]) }),
         json!({ "name": "correct_context",
             "description": "Replace or fix a record. Give only what changes; the rest is inherited. The old record stays as history and points to the new one. reason required.",
             "inputSchema": schema(json!({
                 "id": { "type": "string" }, "reason": { "type": "string" }, "content": { "type": "string" }, "topic": { "type": "string" },
-                "tags": strs.clone(), "pin": { "type": "boolean" }, "anchors": anchors.clone(), "ttl_days": { "type": "number", "exclusiveMinimum": 0 }, "used": used.clone()
+                "tags": strs.clone(), "pin": { "type": "boolean" }, "anchors": anchors.clone(), "ttl_days": { "type": "number", "exclusiveMinimum": 0 }
             }), &["id", "reason"]) }),
         json!({ "name": "retract_context",
             "description": "Withdraw a wrong record without deleting it. restore=true brings back a retracted or expired one. reason required.",
@@ -90,16 +90,22 @@ pub fn list() -> Value {
             "description": "hot = pinned on the board, warm = normal, cold/archive = left out of ordinary search. reason required.",
             "inputSchema": schema(json!({ "id": { "type": "string" }, "visibility": { "type": "string", "enum": VISIBILITY }, "reason": { "type": "string" } }), &["id", "visibility", "reason"]) }),
         json!({ "name": "post_goal",
-            "description": "Post a work card (title), or edit one (id). The new card becomes your work target; parent defaults to it (\"none\" for a root card). kind=overall needs the user's own words as quote, verified in the conversation log; otherwise it stays a proposal.",
+            "description": pick!(
+                "Post a work card (title), or edit one (id). The new card becomes your work target; parent defaults to it (\"none\" for a root card). A request from the user is a work card. kind=overall is only for words where the user says 「全体目標」, quoted verbatim and verified in the conversation log.",
+                "Post a work card (title), or edit one (id). The new card becomes your work target; parent defaults to it (\"none\" for a root card). A request from the user is a work card. kind=overall is only for words where the user says \"overall goal\", quoted verbatim and verified in the conversation log."
+            ),
             "inputSchema": schema(json!({
                 "title": { "type": "string", "description": pick!("短い名前（24字まで。長ければ丸める）", "Short name (up to 24 characters; longer names are shortened)") },
                 "note": { "type": "string", "description": pick!("なぜ・何をするか", "Why, and what will be done") },
                 "kind": { "type": "string", "enum": ["work", "overall"] },
                 "quote": { "type": "string", "description": pick!("ユーザー発言の引用（原文のまま、8字以上）", "The user's words, quoted verbatim (8+ characters)") },
-                "parent": { "type": "string" }, "id": { "type": "string", "description": pick!("編集する札（title・note・parent を変える）", "Card to edit (changes title, note, parent)") }, "used": used.clone()
+                "parent": { "type": "string" }, "id": { "type": "string", "description": pick!("編集する札（title・note・parent を変える）", "Card to edit (changes title, note, parent)") }
             }), &[]) }),
         json!({ "name": "close_goal",
-            "description": "Take a card down when finished: done / dropped / merged (into). A card with work left stays posted. Closing the overall goal needs a user quote said after it was posted. id=pN settles an unconfirmed proposal (give reason).",
+            "description": pick!(
+                "Take a card down when finished: done / dropped / merged (into). A card with work left stays posted. An overall goal comes down with a later user quote that names its number or says 「全体目標」.",
+                "Take a card down when finished: done / dropped / merged (into). A card with work left stays posted. An overall goal comes down with a later user quote that names its number or says \"overall goal\"."
+            ),
             "inputSchema": schema(json!({
                 "id": { "type": "string" }, "state": { "type": "string", "enum": ["done", "dropped", "merged"] },
                 "reason": { "type": "string" }, "into": { "type": "string" }, "quote": { "type": "string" }

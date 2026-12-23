@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/am-domain", "crates/am-store", "crates/am-anchor", "crates/am-embed", "crates/am-tools", "crates/am-cli"]
 
 [workspace.package]
-version = "6.0.0"
+version = "7.0.2"
 edition = "2021"
 license = "MIT"
 

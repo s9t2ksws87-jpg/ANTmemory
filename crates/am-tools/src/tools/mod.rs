@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
-use am_domain::{Basis, Command, GoalClose, Lineage, NewGoal, NewMemory, Proposal, ReadRecord, SearchRecord, UseRecord};
+use am_domain::{Basis, Command, GoalClose, Lineage, NewGoal, NewMemory, ReadRecord, SearchRecord, UseRecord};
 use am_store::query::{self, Filter, MemoryView};
 use am_store::StoreError;
 use rusqlite::OptionalExtension;
@@ -380,7 +380,8 @@ fn flags(ws: &Workspace, v: &MemoryView) -> String {
         out.push(solved.map(|id| tr!("解決報告:{id}", "resolved by:{id}")).unwrap_or_else(|| pick!("未解決", "open").into()));
     }
     if let Some(observation) = observations(ws, v).first() {
-        out.push(tr!("再観測:{}", "re-observed:{}", observation.id));
+        // idだけでは何が更新されたのか読めない（V7を使わせた codex・hermes が挙げた）。題も添える。
+        out.push(tr!("再観測:{} {}", "re-observed:{} {}", observation.id, short(&observation.topic, 24)));
     }
     if let Some(id) = related(ws, &v.id, "supersedes") {
         out.push(tr!("後継:{id}", "replaced by:{id}"));

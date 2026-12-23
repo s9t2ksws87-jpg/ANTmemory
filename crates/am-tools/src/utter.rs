@@ -65,6 +65,26 @@ pub(crate) fn said_after(said_at: &str, posted_at: &str) -> Option<bool> {
     Some(said > posted)
 }
 
+/// 全体を俯瞰した発言か（V7）。引用した範囲に「全体目標」という言葉があるかだけを見る。意味は推測しない。
+///
+/// 作者（2026-12-23）「僕の発言は『全体を俯瞰したもの』と『目の前の物』があるから、それが混ざらないようにしているんだ。
+/// だから、それを徹底させる感じだね。」
+/// V6までは会話ログにある8字以上の引用なら何でも通り、実利用の部屋では「効果音は全部作り直すこと」のような一回の依頼が
+/// 全体目標になって、掲示中が115件になった（外部レビュー Agent Memory Atlas も、引用があるだけで承認ではないと指摘した）。
+pub fn says_overall(quote: &str) -> bool {
+    let q = norm(quote).to_lowercase();
+    q.contains("全体目標") || q.contains("overall goal") // 照合
+}
+
+/// その札を名指しした発言か（「g16は終わり」）。番号の一部（g16 と g160）では当てない。
+pub fn names_goal(quote: &str, id: &str) -> bool {
+    let q = norm(quote).to_lowercase();
+    q.match_indices(id).any(|(i, _)| {
+        let word = |c: char| c.is_ascii_alphanumeric();
+        !q[..i].chars().next_back().is_some_and(word) && !q[i + id.len()..].chars().next().is_some_and(word)
+    })
+}
+
 /// 比べる前の正規化：NFKC、空白をまとめる。
 pub fn norm(s: &str) -> String {
     let s: String = s.nfkc().collect();

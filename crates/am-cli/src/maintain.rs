@@ -1,7 +1,7 @@
 //! 長く使うための手入れ。daemonが定期的に行い、`antmemory maintain` でも手で行える。
 //!
 //! - 毎日のバックアップ（`VACUUM INTO` で、1つの読取りtransactionの一貫した版）。新しい方から BACKUP_KEEP 個を残す
-//! - WALの checkpoint と `PRAGMA optimize`（WALが育ち続けない・索引の統計を新しくする）
+//! - WALの checkpoint（WALが育ち続けない）と、表の統計の更新（`Store::refresh_statistics`。検索を遅くしない）
 //! - ログの回転（daemon.log・hook.log が育ち続けない）
 //!
 //! どれも記憶・イベントは変えない（DBの内容を変えるのは `Store::apply` だけ）。
@@ -104,7 +104,7 @@ pub fn checkpoint(store: &Store) -> anyhow::Result<Checkpoint> {
     let c = store.reader();
     let (busy, wal_pages, done_pages): (i64, i64, i64) =
         c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-    c.execute_batch("PRAGMA optimize;")?;
+    store.refresh_statistics()?;
     Ok(Checkpoint { busy: busy != 0, wal_pages, done_pages })
 }
 
@@ -117,8 +117,6 @@ pub fn checkpoint_without_waiting(db: &Path) -> anyhow::Result<Checkpoint> {
     c.busy_timeout(std::time::Duration::ZERO)?;
     let (busy, wal_pages, done_pages): (i64, i64, i64) =
         c.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-    // 索引の統計の更新は書込を伴う。書き手と重なれば今回は見送る（記憶は変えない派生情報）。
-    let _optimized = c.execute_batch("PRAGMA optimize;");
     Ok(Checkpoint { busy: busy != 0, wal_pages, done_pages })
 }
 

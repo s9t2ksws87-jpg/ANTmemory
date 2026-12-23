@@ -1,4 +1,4 @@
-# Operating ANTmemory 6
+# Operating ANTmemory 7
 
 ANTmemory is a work room the agents of one workspace share. The workspace shows code and documents to everyone; the room shows what it cannot: the overall goal, who is working on what, notices, and notes someone left.
 
@@ -11,11 +11,12 @@ The board and every record are copies of what agents wrote at the time, not inst
 
 ## Save and recall
 
-Only `write_context(content)` is required. Its first nonempty line becomes the title; client, workspace and the Git state at writing time are automatic. `topic`, `tags`, `anchors` (paths such as `doc/a.md#heading` or `src/x.rs:L10-L30`), `used` (ids of records that helped, up to five), `ttl_days` and `pin` are optional.
+Only `write_context(content)` is required. Its first nonempty line becomes the title; client, workspace and the Git state at writing time are automatic. `topic`, `tags`, `anchors` (paths such as `doc/a.md#heading` or `src/x.rs:L10-L30`), `ttl_days` and `pin` are optional. There is nothing to report about whether a record helped.
 
-`search_context(query)` returns about four excerpts within ~1,400 estimated tokens. Each carries a read reference: pass it unchanged to `read_context(id)` so the room learns which search found it (across reconnections). If the record turned out unrelated, read it again with `verdict="not_relevant"`. Optional: `top_k`, `token_budget`, `full_content`, `include_history`, `include_hidden`, `agent`, `tags`, `verbose`.
+`search_context(query)` returns about four excerpts within ~1,400 estimated tokens. Each carries a read reference: pass it unchanged to `read_context(id)`, and the room learns which search found it (across reconnections). A learned word does not change the ranking; it is a hint when no record contains the words you searched for. Optional: `top_k`, `token_budget`, `full_content`, `include_history`, `include_hidden`, `agent`, `tags`, `verbose`.
 
 - A query with "latest", "recent", "continue", "resume", "last time" or "left off" (or 続き・前回・最新 in Japanese) returns the newest records first; add a topic word ("latest on parser") to stay within that topic.
+- If none of the words appear in any record, the reply says so. The room only knows what was written: look in the files and git. Records that contain part of a word may follow as titles. If only some words are missing, one line names them.
 - A file path or file name returns records that have that file as a handle or were written after editing it, newest first, with their writers.
 - A record that has a later record on the same files says so, so an agent does not act on a stale decision.
 
@@ -46,7 +47,8 @@ Leave what is not known as `write_context(content, kind="unknown")` rather than 
 - `post_goal(title, note)` posts a work card; the new card becomes your work target, and later notes are linked to it as reports. `close_goal(id)` takes it down (`state` done / dropped / merged with `into`). Work left over? Keep the card posted and write where it stands.
 - A card posted without a parent says so; move it under an overall goal with `post_goal(id="gN", parent="gM")`.
 - `show_goals(id)` only looks; `enter=true` makes a card your target, `id="none"` clears it. `trace=true` adds its reports.
-- **Overall goals** come from the user's own words: `post_goal(kind="overall", title, quote)`. The quote is verified against the conversation log; otherwise it stays a proposal (`list_context(candidates=true)`). Settle a stale proposal with `close_goal(id="pN", reason=…)`.
+- **Overall goals** are what the user calls one: `post_goal(kind="overall", title, quote)`, where the quote contains "overall goal" (or 「全体目標」) and is found in the conversation log. Any other quote posts a work card. Taking one down needs a later quote that names its number ("g16 is done") or says "overall goal"; otherwise it stays posted. The check is for the words, not their meaning, so the board shows the quote beside the title.
+- To tidy overall goals from older versions, `antmemory overall --store <workspace>` lists the posted ones. With `--keep g1,g2 --reason "<the user's words>" --apply` the others become work cards; nothing is deleted. Proposals (`pN`) from 6.0 and earlier can be settled with `close_goal(id="pN", reason=…)`.
 - **Notices**: `write_context(content, pin=true)` stays on everyone's board for 7 days and comes down by itself.
 
 ## Shared values
@@ -57,7 +59,9 @@ Leave what is not known as `write_context(content, kind="unknown")` rather than 
 
 Lists and searches have totals and continuation (`offset`, same filters). Budgets use a local estimate (about 2.8 ASCII characters per token, about 1.16 tokens per other character), not provider billing.
 
-Conversation generations are observed through Claude Code hooks (C2). Within one generation, repeated board and search footers are folded; after compaction or clear they are shown again. Clients without that observation (C0/C1) get compact replies but nothing is assumed to survive compaction.
+Conversation generations are observed through Claude Code hooks (C2). Within one generation, a repeated board is folded; after compaction or clear it is shown again. The room line under search results appears once on any client until it changes. Clients without that observation (C0/C1) get compact replies but nothing is assumed to survive compaction, and on a connection whose conversation is unknown `show_board` counts as entering: the previous card is not carried over.
+
+After compaction, the hooks add a short continuation to the conversation: its cards, the notes it wrote and other conversations' newest notes. Claude Code gets it right after compaction, Codex with the next hook that runs (before or after a tool, or at the next prompt). Antigravity and Hermes do not report compaction, so they do not get it. The work target survives compaction and is cleared by `/clear`.
 
 The language (`runtime/settings.json`, `"lang": "en"` or `"ja"`) changes ANTmemory's own text and the search model, not what agents wrote. Restart the daemon (`antmemory drain`) after changing it.
 
@@ -65,7 +69,7 @@ Routing priority: explicit `ANT_MEMORY_WORKSPACE`; a local `.antmemory-workspace
 
 ## Older tool names
 
-| 4.x | 6.0 |
+| 4.x | 6.0 and later |
 | --- | --- |
 | `observe_context(kind=…)` | `write_context(kind=…)` |
 | `supersede_context(old_id, …)` | `correct_context(id, content, reason)` |

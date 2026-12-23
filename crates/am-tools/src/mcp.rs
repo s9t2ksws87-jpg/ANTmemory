@@ -258,10 +258,10 @@ mod tests {
         // daemonが名前だけの接続へ実フォルダを結び付ける、照合と実行の間の境界を再現する。
         conn.ws.lock().unwrap().root = Some(new_root);
         let result = conn.call_preverified("post_goal", &args);
-        assert!(!result.is_error && result.text.contains("候補"), "{}", result.text);
+        assert!(!result.is_error && result.text.contains("作業の札として掲げた"), "{}", result.text);
         assert!(conn.session.preverified.is_none());
         let ws = conn.ws.lock().unwrap();
-        assert_eq!(ws.conn().query_row("SELECT count(*) FROM goals", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(ws.conn().query_row("SELECT count(*) FROM goals WHERE kind='overall'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         assert_eq!(ws.conn().query_row("SELECT count(*) FROM utterances", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     }
 }

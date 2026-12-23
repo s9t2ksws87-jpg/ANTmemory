@@ -33,7 +33,7 @@ SOURCES = {'ja': ROOT / 'scripts' / 'global_instructions.md', 'en': ROOT / 'scri
 HEADINGS = ('## 仕事部屋（ant-memory）', '## Work room (ant-memory)', '## 永続メモリ（ant-memory）')
 CLIENTS = ('claude-code', 'codex', 'antigravity', 'hermes')
 CLAUDE_HOOKS = {'SessionStart': None, 'UserPromptSubmit': None, 'PostToolUse': 'Read|Edit|Write|MultiEdit|NotebookEdit'}
-# Codex and Antigravity: the same groups the development installer (install_native_hooks.py) has used since 4.x.
+# Codex and Antigravity: the groups used since 4.x; existing installations are updated in place.
 CODEX_HOOKS = {
     'SessionStart': 'startup|resume|clear|fork',
     'PostCompact': '*',
@@ -43,6 +43,7 @@ CODEX_HOOKS = {
 ANTIGRAVITY_HOOKS_KEY = 'ant-memory-native-v4'  # the name existing installations use; kept so they are updated, not doubled
 ANTIGRAVITY_PRE = r'^(call_mcp_tool|mcp__ant[-_]memory__.*|mcp_ant[-_]memory_.*)$'
 ANTIGRAVITY_POST = r'^(read_file|write_file|edit_file|view_file|write_to_file|replace_file_content|multi_replace_file_content)$'
+ANTIGRAVITY_COMMAND = re.compile(r'^"?[^"]*antmemory(?:\.exe)?"? hook --client antigravity --event \w+$')  # as this script writes it
 HOOK_COMMAND = re.compile(r'antmemory(?:\.exe)?"?\s+hook\b')
 
 
@@ -85,6 +86,20 @@ def exe_text() -> str:
     return EXE.as_posix()
 
 
+def same_command(old: 'str | None', new: str) -> bool:
+    """Whether both run the same thing, whatever the spelling (backslashes, quotes that are not needed)."""
+    def plain(c: str) -> str:
+        c = c.replace('\\', '/') if os.name == 'nt' else c
+        c = c if ' ' in exe_text() else c.replace('"', '')
+        return c.lower() if os.name == 'nt' else c
+    return bool(old) and plain(old) == plain(new)
+
+
+def keep_spelling(old: 'str | None', new: str) -> str:
+    """The existing command if it runs the same thing: Codex asks to trust a hook again when its text changes."""
+    return old if same_command(old, new) else new
+
+
 # ---- global instructions ---------------------------------------------------------------------------------------
 
 def replace_section(text: str, block: str) -> str:
@@ -117,7 +132,7 @@ def merged_entry(old: 'dict | None', client: str, typed: bool) -> dict:
     entry = dict(old or {})
     if typed:
         entry.setdefault('type', 'stdio')
-    entry['command'] = exe_text()
+    entry['command'] = keep_spelling(entry.get('command'), exe_text())
     entry['args'] = ['serve']
     env = dict(entry.get('env') or {})
     env['ANT_MEMORY_CLIENT'] = env.get('ANT_MEMORY_CLIENT') or client
@@ -242,7 +257,8 @@ def mcp_hermes(plan: Plan, path: Path):
     out, replaced = list(lines), False
     for i in range(at + 1, stop):
         if re.match(r'^\s+command:', lines[i]) and indent_of(lines[i]) == sub:
-            out[i] = ' ' * sub + f'command: {command}'
+            if not same_command(lines[i].split(':', 1)[1].strip().strip('"\''), exe_text()):
+                out[i] = ' ' * sub + f'command: {command}'
             replaced = True
     block_text = '\n'.join(lines[at:stop])
     if not replaced:
@@ -269,7 +285,7 @@ def claude_hooks(plan: Plan, path: Path):
         for group in groups:
             for h in group.get('hooks', []):
                 if HOOK_COMMAND.search(h.get('command', '')):
-                    h['command'] = command
+                    h['command'] = keep_spelling(h['command'], command)
                     found = True
         if not found:
             group = {'hooks': [{'type': 'command', 'command': command}]}
@@ -295,7 +311,7 @@ def codex_hooks(plan: Plan, path: Path):
         for group in groups:
             for h in group.get('hooks', []):
                 if HOOK_COMMAND.search(h.get('command', '')):
-                    h['command'] = command
+                    h['command'] = keep_spelling(h['command'], command)
                     found = True
         if not found:
             groups.append({'matcher': matcher, 'hooks': [{'type': 'command', 'command': command, 'timeout': 10}]})
@@ -312,9 +328,18 @@ def antigravity_hooks(plan: Plan, path: Path):
     data = json.loads(old) if old and old.strip() else {}
 
     def handler(event: str) -> dict:
-        return {'type': 'command', 'command': f'"{exe_text()}" hook --client antigravity --event {event}', 'timeout': 10}
+        command = f'"{exe_text()}" hook --client antigravity --event {event}'
+        return {'type': 'command', 'command': keep_spelling(written.get(event), command), 'timeout': 10}
 
     before = data.get(ANTIGRAVITY_HOOKS_KEY)
+    written = {}
+    for g in (before or {}).values():
+        for x in g:
+            for h in x.get('hooks', [x]):
+                written[h.get('command', '').rsplit(' ', 1)[-1]] = h.get('command')
+    if before and not all(ANTIGRAVITY_COMMAND.match(h.get('command', '')) for g in before.values() for x in g for h in x.get('hooks', [x])):
+        plan.note(f'Antigravity: "{ANTIGRAVITY_HOOKS_KEY}" in {path} was changed by hand; left as it is.')
+        return
     data[ANTIGRAVITY_HOOKS_KEY] = {
         'SessionStart': [handler('SessionStart')],
         'PreToolUse': [{'matcher': ANTIGRAVITY_PRE, 'hooks': [handler('PreToolUse')]}],
@@ -352,7 +377,7 @@ def hermes_home(home: Path, given: 'Path | None') -> Path:
     return home / '.hermes'
 
 
-def main() -> int:
+def main(argv: 'list | None' = None) -> int:
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(encoding='utf-8')
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -364,7 +389,7 @@ def main() -> int:
     p.add_argument('--no-hooks', action='store_true')
     p.add_argument('--home', type=Path, default=Path.home(), help='home folder to configure (for tests)')
     p.add_argument('--hermes-home', type=Path, help='Hermes folder (default: HERMES_HOME, %%LOCALAPPDATA%%/hermes or ~/.hermes)')
-    a = p.parse_args()
+    a = p.parse_args(argv)
     if not EXE.is_file():
         print(f'{EXE} is missing. Extract the whole release ZIP, or build and run "antmemory install" first.')
         return 2

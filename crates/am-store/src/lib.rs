@@ -83,6 +83,17 @@ fn derived_indexes(conn: &Connection) -> Result<()> {
 }
 
 impl Store {
+    /// 表の行数の統計を今に合わせる（派生情報。記録は変えない）。変わっていなければ何もしない。
+    ///
+    /// 統計が古いと、SQLiteは大きくなった表を「小さいから全部なめればよい」と読み、検索のたびに全文検索をやり直す。
+    /// 実利用の部屋では、統計が2件の頃のまま記録が2,229件になり、検索の中央値が13.5秒になっていた（2026-12-23）。
+    /// - `0x10000`：この接続でまだ使っていない表も見る。付けない `PRAGMA optimize` は、開いたばかりの接続では何もしない。
+    /// - 統計は接続ごとに読み込まれるので、長く開いている書き手の接続では、その接続自身で呼ぶ。
+    pub fn refresh_statistics(&self) -> Result<()> {
+        self.conn.execute_batch("PRAGMA optimize=0x10002")?;
+        Ok(())
+    }
+
     /// 新しいv4 DBを作る。同じパスに既にあれば拒否する（上書きしない）。
     pub fn create(path: &Path, build: &str) -> Result<Store> {
         Self::create_with_model(path, build, None)
@@ -175,7 +186,12 @@ impl Store {
             }
             tx.commit()?;
         }
-        Ok(Store { conn, freeze_marker: path.parent().map(|p| p.join(V4_FROZEN)) })
+        let store = Store { conn, freeze_marker: path.parent().map(|p| p.join(V4_FROZEN)) };
+        if !read_only && !path.parent().is_some_and(|p| p.join(V4_FROZEN).exists()) {
+            // 他の接続が書込中なら見送る。遅いだけで結果は同じなので、開くことを止めない。
+            let _busy = store.refresh_statistics();
+        }
+        Ok(store)
     }
 
     /// 読取り用。書込はできない（`&Connection` からは apply を呼べない）。
@@ -209,6 +225,7 @@ impl Store {
             Command::CloseGoal { id, how, reason, utterance } => w.close_goal(&id, how, reason, utterance)?,
             Command::ProposeGoal(p) => w.propose_goal(p)?,
             Command::ResolveProposal { id, reason } => w.resolve_proposal(&id, &reason)?,
+            Command::DemoteGoal { id, reason } => w.demote_goal(&id, &reason)?,
             Command::RecordConnection(c) => w.record_connection(c)?,
             Command::BumpConversation { conversation_id, client, session, source, bump } => {
                 w.bump_conversation(&conversation_id, &client, &session, &source, bump)?
@@ -770,6 +787,19 @@ impl W<'_> {
             params![p.id, p.action, p.goal_id, p.parent, p.title, p.quote, p.reason, self.cx.actor, self.cx.conn_id, self.ts],
         )?;
         Ok(applied(vec![seq], json!({ "id": p.id })))
+    }
+
+    fn demote_goal(&self, id: &str, reason: &str) -> Result<Applied> {
+        match self.goal_row(id)? {
+            None => return pre(tr!("札が無い: {id}", "No such card: {id}")),
+            Some((kind, state, _)) if kind != "overall" || state != "posted" => {
+                return pre(tr!("掲示中の全体目標ではない: {id}（{kind}・{state}）", "Not a posted overall goal: {id} ({kind}, {state})"));
+            }
+            _ => {}
+        }
+        let seq = self.event("goal_edited", Some(id), json!({ "kind": "work", "kind_before": "overall", "reason": reason }))?;
+        self.tx.execute("UPDATE goals SET kind='work', updated_seq=?2 WHERE id=?1", params![id, seq])?;
+        Ok(applied(vec![seq], json!({ "id": id })))
     }
 
     fn resolve_proposal(&self, id: &str, reason: &str) -> Result<Applied> {

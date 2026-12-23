@@ -29,22 +29,6 @@ pub(super) fn fit_title(t: &str) -> (String, Option<String>) {
     (format!("{}…", t.chars().take(23).collect::<String>()), Some(t.to_string()))
 }
 
-/// 同じ候補が既に開いていれば、そのidを返す（V6）。
-/// 照合できない同じ引用で掲げ直すたびに候補が増え、実利用の部屋では p1・p2、p4・p5 が同じ引用のまま残っていた。
-fn open_duplicate(ws: &Workspace, action: &str, goal_id: Option<&str>, title: Option<&str>, quote: &str) -> Option<String> {
-    query::open_proposals(ws.conn())
-        .ok()?
-        .into_iter()
-        .find(|p| {
-            p.action == action
-                && match action {
-                    "close" => p.goal_id.as_deref() == goal_id,
-                    _ => (!quote.trim().is_empty() && utter::norm(&p.quote) == utter::norm(quote)) || (title.is_some() && p.title.as_deref() == title),
-                }
-        })
-        .map(|p| p.id)
-}
-
 /// 引用の片方が他方を含めば、同じ発言を指している（長く引いて照合できず、短く引き直して掲げた場合。実利用の部屋の p7 と g260）。
 fn quotes_overlap(a: &str, b: &str) -> bool {
     let (a, b) = (utter::norm(a), utter::norm(b));
@@ -67,17 +51,11 @@ pub(super) fn post_goal(ws: &mut Workspace, s: &mut Session, a: &A) -> R {
             None => tr!("札 {id} を編集した。", "Edited card {id}."),
         });
     }
-    let kind = a.one_of("kind", &["overall", "work"])?.unwrap_or_else(|| "work".into());
+    let mut kind = a.one_of("kind", &["overall", "work"])?.unwrap_or_else(|| "work".into());
     let (title, long_title) = fit_title(&a.req("title")?);
     let quote = a.s("quote")?.filter(|q| !q.trim().is_empty());
     let note = a.s("note")?.filter(|q| !q.trim().is_empty());
     let used = a.strs("used")?.unwrap_or_default();
-    let parent = match a.s("parent")? {
-        Some(p) if p == "none" => None,
-        Some(p) => Some(p),
-        None if kind == "work" => s.focus.clone(),
-        None => None,
-    };
 
     let t = Tree::load(ws).map_err(err)?;
     let gid = format!("g{}", query::next_goal_number(ws.conn()).map_err(err)?);
@@ -94,71 +72,49 @@ pub(super) fn post_goal(ws: &mut Workspace, s: &mut Session, a: &A) -> R {
                 );
                 utterance = Some(u);
             }
-            utter::Outcome::NotFound { why, searched } => {
-                if kind == "overall" {
-                    // 照合できない全体目標は、候補に留める（正式な札にしない）。
-                    if let Some(dup) = open_duplicate(ws, "post", None, Some(&title), q) {
-                        return Ok(tr!(
-                            "全体目標は掲げていない。同じ候補（未確認）{dup} が既にある（新しくは作らない）: {title}\n理由: {why}（会話ログ{}件を探した）\n照合できる発言を quote にして呼び直せば掲げられる", "No overall goal posted. The same proposal (unconfirmed) {dup} already exists (no new one made): {title}\nReason: {why} (searched {} conversation logs)\nCall again with words that can be checked as quote to post it",
-                            searched.len()
-                        ));
-                    }
-                    let pid = format!("p{}", query::next_proposal_number(ws.conn()).map_err(err)?);
-                    let _r = ws
-                        .apply(
-                            &cx,
-                            Command::ProposeGoal(Proposal {
-                                id: pid.clone(),
-                                action: "post".into(),
-                                goal_id: None,
-                                parent: None,
-                                title: Some(title.clone()),
-                                quote: q.clone(),
-                                reason: Some(why.clone()),
-                            }),
-                        )
-                        .map_err(err)?;
-                    return Ok(tr!(
-                        "全体目標は掲げていない。候補（未確認）{pid} として記録した: {title}\n理由: {why}（会話ログ{}件を探した）\n全体目標が未設定でも、作業目標で進められる。後で照合できたら、同じ quote で post_goal(kind=\"overall\") を呼び直す", "No overall goal posted. Recorded as proposal (unconfirmed) {pid}: {title}\nReason: {why} (searched {} conversation logs)\nWork can go on with work goals without an overall goal. If the quote can be checked later, call post_goal(kind=\"overall\") again with the same quote",
-                        searched.len()
-                    ));
-                }
+            utter::Outcome::NotFound { why, .. } => {
                 basis.push(Basis::UnverifiedQuote { quote: q.clone() });
                 verify_note = tr!("引用は会話ログで照合できなかった（{why}）。未確認の引用として持つ", "The quote was not found in the conversation log ({why}); kept as an unverified quote");
             }
         }
     }
+    // 全体目標は、ユーザーが「全体目標」と言った発言だけから作る。目の前の依頼なら、そのまま作業の札にする（V7）。
+    // 候補を作ってAgentに片付けさせることはしない（作者「検索や書き込みを行うだけで完結し、それ以外のすべてをANTmemory側で受け持つ」）。
+    let mut kind_note = String::new();
+    if kind == "overall" {
+        match &utterance {
+            Some(u) if utter::says_overall(&u.quoted_span) => {
+                // 別の会話が同じ発言の全体目標を既に掲げていれば、重ねずにそれを作業先にする。
+                // 同じ会話が一つの発言を二つに分けて掲げるのは通す（「制作Aと制作Bを全体目標として進めたい」）。
+                let mine = query::posted_in_conversation(ws.conn(), s.conversation_id().as_deref()).map_err(err)?;
+                if let Some(same) = t.goals.iter().find(|g| {
+                    g.kind == "overall" && g.state == "posted" && !mine.contains(&g.id) && g.basis.iter().any(|b| matches!(b, Basis::Utterance { quote, .. } if quotes_overlap(quote, &u.quoted_span)))
+                }) {
+                    s.focus = Some(same.id.clone());
+                    return Ok(tr!("同じ発言の全体目標 {} {} が既に掲がっている（新しくは作らない）。\n作業対象: {}", "Overall goal {} {} with the same words is already posted (no new one made).\nwork target: {}", same.id, same.title, same.id));
+                }
+            }
+            _ => {
+                kind = "work".into();
+                kind_note = pick!(
+                    "作業の札として掲げた（全体目標は、ユーザーが「全体目標」と言った発言を引用したときだけ）",
+                    "Posted as a work card (an overall goal needs a quote where the user says \"overall goal\")"
+                )
+                .into();
+            }
+        }
+    }
+    let parent = match a.s("parent")? {
+        Some(p) if p == "none" => None,
+        Some(p) => Some(p),
+        None if kind == "work" => s.focus.clone(),
+        None => None,
+    };
     if let Some(n) = &note {
         basis.push(Basis::Initiative { note: n.clone(), from: used.first().cloned() });
     }
     if let Some(lt) = &long_title {
         basis.push(Basis::Initiative { note: tr!("札の名前は24字に丸めた。元の名前: {lt}", "The card name was shortened to 24 characters. Original name: {lt}"), from: None });
-    }
-    if kind == "overall" && quote.is_none() {
-        // 引用の無い全体目標は、エラーにせず候補に留める（正式な札にはしない）。
-        if let Some(dup) = open_duplicate(ws, "post", None, Some(&title), "") {
-            return Ok(tr!("全体目標の同じ候補（未確認）{dup} が既にある（新しくは作らない）: {title}\n言った発言を quote に入れて呼び直せば掲げられる", "The same overall-goal proposal (unconfirmed) {dup} already exists (no new one made): {title}\nCall again with the user\'s words as quote to post it"));
-        }
-        let pid = format!("p{}", query::next_proposal_number(ws.conn()).map_err(err)?);
-        let _r = ws
-            .apply(
-                &cx,
-                Command::ProposeGoal(Proposal {
-                    id: pid.clone(),
-                    action: "post".into(),
-                    goal_id: None,
-                    parent: None,
-                    title: Some(title.clone()),
-                    quote: String::new(),
-                    reason: Some(note.clone().unwrap_or_else(|| pick!("ユーザー発言の引用が無い", "no quote of the user\'s words").into())),
-                }),
-            )
-            .map_err(err)?;
-        return Ok(tr!(
-            "全体目標の候補（未確認）{pid} として記録した: {title}
-全体目標はユーザーが言ったときだけ正式にする。言った発言を quote に入れて呼び直せば掲げられる。作業目標（kind を省く）ならこのまま掲げられる", "Recorded as overall-goal proposal (unconfirmed) {pid}: {title}
-An overall goal becomes official only when the user said it. Call again with the user's words as quote to post it. A work goal (omit kind) can be posted as is"
-        ));
     }
     if kind == "work" && parent.is_none() && quote.is_none() && note.is_none() {
         // 理由を書かなくても掲げられる。誰がいつ掲げたかは残る。
@@ -223,7 +179,9 @@ An overall goal becomes official only when the user said it. Call again with the
             out.push(tr!("親なし（全体目標の下に置くなら post_goal(id=\"{gid}\", parent=…)。最近動いた全体目標: {}）", "no parent (to put it under an overall goal: post_goal(id=\"{gid}\", parent=…); recently active overall goals: {})", recent.join("・")));
         }
     }
-    if !verify_note.is_empty() {
+    if !kind_note.is_empty() {
+        out.push(kind_note);
+    } else if !verify_note.is_empty() {
         out.push(verify_note);
     }
     let settled: Vec<String> = first_resolved.into_iter().chain(resolves).collect();
@@ -278,13 +236,16 @@ pub(super) fn close_goal(ws: &mut Workspace, s: &mut Session, a: &A) -> R {
     let cx = s.apply_ctx();
     let mut utterance = None;
     if g.kind == "overall" {
-        // 全体目標はユーザーが決めたもの。下ろすにも、ユーザーが終わりを言った発言を照合する（Q2）。
-        // 照合できないときはエラーで止めず、「下ろす候補」として記録して先へ進めるようにする。
+        // 全体目標はユーザーが決めたもの。下ろすにも、ユーザーがその札（番号か「全体目標」）を言った発言を照合する（Q2・V7）。
+        // 照合できないときはエラーで止めず、掲げたまま先へ進めるようにする。
         let quote = a.s("quote")?.filter(|q| !q.trim().is_empty());
         let check = closing_check(ws, &id)?.ok_or_else(|| tr!("札 {id} の全体目標の根拠が見つからない", "The overall-goal basis of card {id} was not found"))?;
         let outcome: Result<am_domain::Utterance, String> = match &quote {
             None => Err(pick!("終わりを言ったユーザー発言の引用（quote）が無い", "no quote of the user\'s words saying it is finished").into()),
             Some(q) => match verify_quote(ws, s, q, Some(&check)) {
+                utter::Outcome::Found(u) if !utter::says_overall(&u.quoted_span) && !utter::names_goal(&u.quoted_span, &id) => {
+                    Err(tr!("引用した発言に、札の番号 {id} も「全体目標」も出てこない", "The quoted words mention neither card {id} nor \"overall goal\""))
+                }
                 utter::Outcome::Found(u) => check.check(&u).map(|()| u),
                 utter::Outcome::NotFound { why, .. } => Err(why),
             },
@@ -292,33 +253,8 @@ pub(super) fn close_goal(ws: &mut Workspace, s: &mut Session, a: &A) -> R {
         match outcome {
             Ok(u) => utterance = Some(u),
             Err(why) => {
-                if let Some(dup) = open_duplicate(ws, "close", Some(&id), None, "") {
-                    return Ok(tr!(
-                        "全体目標 {id} 「{}」の「下ろす候補」{dup} が既にある（{why}）。終わりを言ったユーザー発言を quote にして呼び直せば下ろせる", "A close proposal {dup} for overall goal {id} \"{}\" already exists ({why}). Call again with the user\'s words saying it is finished as quote to close it",
-                        g.title
-                    ));
-                }
-                let pid = format!("p{}", query::next_proposal_number(ws.conn()).map_err(err)?);
-                let _r = ws
-                    .apply(
-                        &cx,
-                        Command::ProposeGoal(Proposal {
-                            id: pid.clone(),
-                            action: "close".into(),
-                            goal_id: Some(id.clone()),
-                            parent: None,
-                            title: None,
-                            quote: quote.clone().unwrap_or_default(),
-                            reason: Some(reason.clone().map(|r| tr!("{r}（{why}）", "{r} ({why})")).unwrap_or(why.clone())),
-                        }),
-                    )
-                    .map_err(err)?;
                 return Ok(tr!(
-                    "全体目標 {id} 「{}」を「下ろす候補」{pid} として記録した（{why}）。
-全体目標はユーザーが決めたものなので、下ろすのはユーザーが終わりを言ったとき：その発言を quote にして close_goal を呼び直せば下ろせる。
-配下の作業目標は今まで通り下ろせる。この札を待たずに次の作業へ進んでよい", "Recorded a close proposal {pid} for overall goal {id} \"{}\" ({why}).
-The user decided the overall goal, so it is closed when the user says it is finished: call close_goal again with those words as quote.
-Work goals under it can be closed as usual. You may go on to the next work without waiting for this card",
+                    "全体目標 {id} 「{}」は掲げたまま（{why}）。下ろすのは、ユーザーが「{id}は終わり」のように言ったとき：その発言を quote にする。\n配下の作業の札は今まで通り下ろせる", "Overall goal {id} \"{}\" stays posted ({why}). It comes down when the user says so, for example \"{id} is finished\": pass those words as quote.\nWork cards under it can be closed as usual",
                     g.title
                 ));
             }
@@ -367,6 +303,10 @@ Work goals under it can be closed as usual. You may go on to the next work witho
 pub(super) fn show_board(ws: &mut Workspace, s: &mut Session, a: &A) -> R {
     let budget = a.int("token_budget", 100, 1_000_000)?.unwrap_or(crate::render::budget::BOARD as i64) as usize;
     let full = a.b("full")?.unwrap_or(false);
+    s.enter_room();
+    // 板は検索の末尾の1行の中身を全て含むので、入ってすぐの検索では繰り返さない。
+    let footer = goals::summary(ws, s).map_err(err)?;
+    s.footer_shown = (!footer.is_empty()).then_some(footer);
     // 1tokenに入る字数は内容で変わるので、字数で描いてから概算tokenで確かめる。
     let mut chars = budget * 2;
     loop {

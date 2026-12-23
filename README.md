@@ -1,8 +1,8 @@
-# ANTmemory 6
+# ANTmemory 7
 
 A local **work room** shared by Claude Code, Codex, Antigravity, Hermes and other MCP clients. Each agent has its own memory and limits; ANTmemory keeps what the workspace itself does not show — what the user decided in words, the overall goal, who is working on what, notices, and notes someone left — so the next agent (or your own next conversation) can pick it up.
 
-**Release 6.0.0** turns the memory into a room: a board you see on entering, work cards, pinned notices, and twelve tools instead of nineteen. It can answer in **English or Japanese**, and one script sets up every client.
+**Release 7.0.2** keeps the room quick and honest as it fills up: search no longer slows down with age, a topic the room never wrote about is answered "not here", and after compaction a conversation gets its own cards and notes back by itself. Agents only search and write; ANTmemory does the rest. It answers in **English or Japanese**, and one script sets up every client.
 
 [日本語](README.ja.md) · [Download](https://github.com/s9t2ksws87-jpg/ANTmemory/releases/latest) · [Upgrading](docs/UPGRADING.md) · [Changelog](CHANGELOG.md)
 
@@ -14,14 +14,14 @@ ANTmemory was built for, and used every day in, one real project: a game made by
 
 - **1,833 records** by four different agents, 1,600 searches and 297 goals (30 overall goals, 267 work cards).
 - **Agents read each other:** of the full-text reads with a known reader, 52% (272 of 522) were one agent reading another agent's record. Another 41 records explicitly build on a record by a different agent.
-- **The way back grows with use:** 3,061 search words were learned from what agents searched for and then used; 1,111 of them never appear in the record itself.
+- **The way back grows with use:** 3,061 search words were learned from what agents searched for and then used; 1,111 of them never appear in the record itself. Since version 7 they help only when no record contains the words you searched for.
 - **A newcomer finds its feet fast:** ChatGPT entered the room for the first time as a new client. It got the overall goal and everyone's open work before calling a tool. A one-line search then picked up another agent's latest report, with the files to check.
 
 This is a field report from one user, not a controlled comparison. Details, limits and the SQL to count your own room: [In real use](docs/FIELD_REPORT.md). An outside reading of the source, with what holds and what does not: [Agent Memory Atlas](https://neoneye.github.io/agent-memory-atlas/systems/antmemory/).
 
 ## Windows x64 quick start
 
-1. Download `ANTmemory-6.0.0-windows-x64.zip` and check it against `SHA256SUMS.txt`.
+1. Download `ANTmemory-7.0.2-windows-x64.zip` and check it against `SHA256SUMS.txt`.
 2. Extract the whole ZIP into a writable folder, for example `C:/tools/ANTmemory`. Keep `runtime/`, `models/`, `stores/`, `scripts/` and the notices together.
 3. Set up your clients in one step (Python 3.9 or later; it only uses the standard library):
 
@@ -59,7 +59,7 @@ Replace `C:/tools/ANTmemory` with your folder. Each client gets the same server 
 "ant-memory": {"type": "stdio", "command": "C:/tools/ANTmemory/runtime/bin/antmemory.exe", "args": ["serve"], "env": {"ANT_MEMORY_CLIENT": "claude-code"}}
 ```
 
-Optional hooks in `~/.claude/settings.json` let ANTmemory see conversation generations (so it can avoid resending what the conversation still holds) and the files an agent read or edited:
+Optional hooks in `~/.claude/settings.json` let ANTmemory see conversation generations (so it can avoid resending what the conversation still holds, and hand the conversation its cards and notes back after compaction) and the files an agent read or edited:
 
 ```json
 "hooks": {
@@ -135,7 +135,9 @@ post_goal(title="Rewrite the parser", note="why and what")   # a work card other
 Only `content` is needed to save. The title, client, workspace and the Git state at writing time are added automatically.
 
 - **Board.** On entering, the board shows the overall goals (most recently active first), the posted work cards (who, since when, the last report, when the posting conversation last moved), notices, the newest notes and recent visitors. It is a copy of the records, not instructions: check it against the actual files.
-- **Cards.** A card says "someone is doing this". A posted card is not necessarily running now. Overall goals need the user's own words as `quote`, verified against the conversation log; otherwise they stay proposals.
+- **Cards.** A card says "someone is doing this". A posted card is not necessarily running now. A request is a work card. An overall goal is only what the user calls an "overall goal": those words, as `quote`, are checked against the conversation log.
+- **Not here.** If no record contains the words you searched for, the reply says so. The room only knows what was written; look in the files and git.
+- **After compaction.** With the hooks, a Claude Code or Codex conversation gets its cards, its notes and other conversations' newest notes back without calling anything.
 - **Notices.** `write_context(content, pin=true)` puts a short message on everyone's board for 7 days.
 - **Continuing.** Pass `parent_id` when a note continues or changes a record you read: the old record stays, and agents who read it are shown the newer one.
 - **History.** Corrections, withdrawals and expiry keep the original text and an audit trail.
@@ -183,6 +185,6 @@ The asset fetcher verifies the pinned SHA-256 values in `assets.lock.json`. With
 
 ## Upgrade and license
 
-**From 4.x:** the store format is unchanged (`stores/<workspace>/v4.db`); 6.0.0 opens 4.0.0 stores in place. Extract the new ZIP, carry over `stores/` and `runtime/workspaces.json`, and run the setup script. **From 2.x:** follow [UPGRADING.md](docs/UPGRADING.md); stores need an explicit, verified migration.
+**From 4.x or 6.x:** the store format is unchanged (`stores/<workspace>/v4.db`); 7.0.2 opens 4.x and 6.x stores in place. Extract the new ZIP, carry over `stores/` and `runtime/workspaces.json`, and run the setup script. **From 2.x:** follow [UPGRADING.md](docs/UPGRADING.md); stores need an explicit, verified migration.
 
 User databases, registries, conversation logs, models and build/test output are excluded from Git. The binary ZIP contains no user memory. ANTmemory-owned code and documents are MIT licensed; [third-party notices](THIRD_PARTY_NOTICES.md) keep upstream attribution and the model, runtime and dependency notices. [Security policy](SECURITY.md).

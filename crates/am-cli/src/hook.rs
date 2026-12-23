@@ -79,21 +79,30 @@ fn antigravity_noop(event: Option<&str>) -> Value {
 
 fn output(ev: &am_tools::hooks::HookEvent, reply: &Value, raw: &Value) -> anyhow::Result<Option<Value>> {
     anyhow::ensure!(reply["ok"] == true, "hook: daemon rejected observation");
+    // 1つの返事に、道具の引数の書き換え（会話の識別）と、会話へ足す文（圧縮の後の続き）の両方が載ることがある。
+    let mut out = serde_json::Map::new();
     if let Some(token) = reply["context"].as_str() {
         let mut args = ev.tool_input.clone();
         args.as_object_mut()
             .ok_or_else(|| anyhow::anyhow!("hook: invalid tool args"))?
             .insert(am_tools::hooks::CONTEXT_KEY.into(), json!(token));
-        return Ok(Some(if ev.client == "antigravity" {
+        if ev.client == "antigravity" {
             if raw["toolCall"]["name"] == "call_mcp_tool" {
                 let mut envelope = raw["toolCall"]["args"].clone();
                 envelope["Arguments"] = args;
                 args = envelope;
             }
-            json!({"decision":"allow", "overwrite":args})
-        } else {
-            json!({"hookSpecificOutput":{"hookEventName":"PreToolUse", "permissionDecision":"allow", "updatedInput":args}})
-        }));
+            return Ok(Some(json!({"decision":"allow", "overwrite":args})));
+        }
+        out.insert("permissionDecision".into(), json!("allow"));
+        out.insert("updatedInput".into(), args);
+    }
+    if let Some(text) = reply["resume"].as_str() {
+        out.insert("additionalContext".into(), json!(text));
+    }
+    if !out.is_empty() {
+        out.insert("hookEventName".into(), json!(ev.event));
+        return Ok(Some(json!({"hookSpecificOutput":out})));
     }
     Ok((ev.client == "antigravity").then(|| antigravity_noop(Some(&ev.event))))
 }
@@ -139,6 +148,15 @@ pub fn run(client: Option<String>, event: Option<String>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compaction_reply_goes_into_the_conversation() {
+        let ev = normalize(&json!({"session_id":"s","cwd":"a","hook_event_name":"SessionStart","source":"compact"}), "claude-code", None).unwrap();
+        let v = output(&ev, &json!({"ok":true,"resume":"続き"}), &json!({})).unwrap().unwrap();
+        assert_eq!(v["hookSpecificOutput"]["additionalContext"], "続き");
+        assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SessionStart");
+        assert!(output(&ev, &json!({"ok":true,"resume":null}), &json!({})).unwrap().is_none(), "渡す物が無ければ何も出さない");
+    }
+
     #[test]
     fn multiple_workspace_paths_must_resolve_to_the_same_room() {
         let d = tempfile::tempdir().unwrap();

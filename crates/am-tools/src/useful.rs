@@ -1,7 +1,8 @@
 //! 「役に立ったか」→ 学習tagsの強度（設計案v2 §6）。
 //!
 //! 読まれたことは数えない。数えるのは cited / followed / anchored_outcome / goal_done と、
-//! 否定の rejected / reformulated だけ。初期値（重み・α・半減期）はU11で確かめる仮の値。
+//! 否定の rejected / reformulated だけ。
+//! V7から、覚えた語は検索の順位に足さない（`search::chosen_before` の注）。本文に問いの語が無いときの手掛かりにだけ使う。
 
 use std::collections::HashMap;
 
@@ -19,16 +20,9 @@ pub const W_REFORMULATED: f64 = -W_RECALLED;
 /// 検索由来タグ：検索から選んで本文を読んだ（思い出す語の実績。有用性とは別に数える）。
 pub const W_RECALLED: f64 = 0.3;
 pub const RECALL_CAP: f64 = 1.0;
-pub const RECALL_ALPHA: f64 = 0.1;
 pub const KIND_RECALLED: &str = "recalled";
 pub const STRENGTH_CAP: f64 = 3.0;
 pub const HALF_LIFE_DAYS: f64 = 90.0;
-/// 順位への寄与：α × 一致した語の最大の強度。複合語（盤面・盤面勝率・盤面勝率君）が重なって数が増えても、
-/// 寄与が膨らまないよう、和ではなく最大を使う。上限は基礎スコアの上位1件（1.0）より十分小さくする。
-pub const ALPHA: f64 = 0.1;
-pub const BONUS_CAP: f64 = 0.3;
-/// 学習tagsだけで当たった記憶が、通常の表に入れる数。
-pub const LEARNED_ONLY_SLOTS: usize = 2;
 /// 1回の書込で `used` に数える数。
 pub const USED_LIMIT: usize = 5;
 /// 読んでから「使った」とみなせる時間の範囲。
@@ -64,14 +58,6 @@ fn decay(rows: &[TagRow], class: &str, cap: f64) -> HashMap<String, Vec<(String,
         v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     }
     out
-}
-
-pub fn recall_bonus(strengths: &[(String, f64)]) -> f64 {
-    RECALL_ALPHA * strengths.iter().map(|(_, s)| *s).fold(0.0, f64::max)
-}
-
-pub fn bonus(strengths: &[(String, f64)]) -> f64 {
-    (ALPHA * strengths.iter().map(|(_, s)| *s).fold(0.0, f64::max)).min(BONUS_CAP)
 }
 
 pub fn since(hours: i64) -> String {
@@ -250,7 +236,6 @@ mod tests {
         assert!((s["a"][0].1 - STRENGTH_CAP).abs() < 1e-6, "上限");
         assert!((s["b"][0].1 - 0.5).abs() < 1e-3, "90日で半分");
         assert!(!s.contains_key("c"), "recall は有用性に入れない");
-        assert!(bonus(&s["a"]) <= BONUS_CAP);
         assert!(recall_strengths(&[row("c", 3.0, &now, "recall")])["c"][0].1 <= RECALL_CAP);
     }
 }

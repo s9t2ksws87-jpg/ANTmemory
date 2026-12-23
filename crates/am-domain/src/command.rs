@@ -155,6 +155,8 @@ pub enum Command {
     ProposeGoal(Proposal),
     /// 候補（未確認）を片付ける（V6）。正式な札にならないまま残り続けた候補を、理由を残して下ろす。行は消さない。
     ResolveProposal { id: String, reason: String },
+    /// 掲示中の全体目標を、作業の札にする（V7）。根拠の発言・配下・履歴はそのまま。
+    DemoteGoal { id: String, reason: String },
     RecordConnection(ConnectionRecord),
     /// 会話の世代を進める（圧縮・clear）。焦点と保持版はdaemon側で捨てる。
     BumpConversation { conversation_id: String, client: String, session: String, source: String, bump: bool },
@@ -186,6 +188,7 @@ impl Command {
             Command::CloseGoal { .. } => "close_goal",
             Command::ProposeGoal(_) => "propose_goal",
             Command::ResolveProposal { .. } => "resolve_proposal",
+            Command::DemoteGoal { .. } => "demote_goal",
             Command::RecordConnection(_) => "record_connection",
             Command::BumpConversation { .. } => "bump_conversation",
             Command::RecordSearch(_) => "record_search",

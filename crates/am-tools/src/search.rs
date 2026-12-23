@@ -38,10 +38,45 @@ pub struct Semantic {
     pub note: Option<String>,
 }
 
+#[derive(Default)]
 pub struct Ranked {
     pub hits: Vec<Hit>,
     pub terms: Vec<String>,
     pub semantic: Semantic,
+    /// 問いに書かれた語のうち、部屋のどの記録の本文にも出てこない語（V7）。
+    pub absent: Vec<String>,
+    /// 問いの語が一つも部屋に出てこない。`hits` は、前にその語で探して選ばれた記憶だけになる。
+    pub nothing: bool,
+    /// `nothing` のとき、手掛かりになるかもしれない記憶（本文は出さず、題だけ見せる）。
+    /// 語の一部が出てくる記憶（とその語）。無ければ、意味が背景から際立って近い記憶（語はNone）。
+    pub near: Vec<(String, Option<String>)>,
+}
+
+/// 問いの語（他の語に含まれる短い語は除く）のうち、部屋のどの記録にも出てこない語。
+///
+/// 「無い」と言う根拠は字面だけにする。意味の近さでは見分けられない：過去に読まれた241の問いと、部屋に無い話題の20の問いで、
+/// 近さの突出（最良−平均）/標準偏差 の中央値はどちらも3.0だった。字面なら、読まれた241の問いを1つも「無い」にしない（2026-12-23）。
+/// 「無い」は部屋全体について言うので、撤回済み・隠した記録も含めて確かめる。
+fn absent_words(conn: &rusqlite::Connection, words: Vec<String>, found: &[query::FtsRow]) -> am_store::Result<Vec<String>> {
+    let mut left: Vec<String> = words.into_iter().filter(|w| !found.iter().any(|r| r.body_folded.contains(w.as_str()))).collect();
+    if left.is_empty() {
+        return Ok(left);
+    }
+    let mut st = conn.prepare_cached("SELECT topic || ' ' || content || ' ' || tags_json FROM memories")?;
+    let mut rows = st.query([])?;
+    while let Some(r) = rows.next()? {
+        let body = crate::terms::normalize(&r.get::<_, String>(0)?);
+        left.retain(|w| !body.contains(w.as_str()));
+        if left.is_empty() {
+            break;
+        }
+    }
+    Ok(left)
+}
+
+/// 他の語に含まれる語を除いた、問いの語（「aiちゃん」の中の「ai」は数えない）。
+fn whole_words(terms: &[String]) -> Vec<String> {
+    terms.iter().filter(|t| !terms.iter().any(|u| u != *t && u.contains(t.as_str()))).cloned().collect()
 }
 
 fn round2(x: f64) -> f64 {
@@ -205,15 +240,18 @@ fn search_recent(ws: &Workspace, a: &SearchArgs, topic: &str) -> am_store::Resul
             .enumerate()
             .map(|(i, id)| Hit { id, score: round2(1.0 - i as f64 / (2.0 * n)), reasons: vec!["recent".into()], learned: vec![], recall: vec![] })
             .collect();
-        return Ok(Ranked { hits, terms: vec![], semantic });
+        return Ok(Ranked { hits, semantic, ..Default::default() });
     }
     // 新しい順に並べ直すので、関連の上位だけで切らずに広く取る（話題の記録が数十件ある作業で、最新が枠外に落ちない）。
     let inner = SearchArgs { query: topic.to_string(), top_k: 200, ..a.clone() };
     let mut r = search_by_content(ws, &inner)?;
+    if r.nothing {
+        r.hits.truncate(a.top_k);
+        return Ok(r);
+    }
     // 話題の語を最も多く含む層だけを、新しい順に。「AIちゃん 絵柄」で「AIちゃん」だけの記録を新しさで押し上げない。
     // 他の語に含まれる語（「aiちゃん」の中の「ai」）は数えない。字面で1語も当たらないときは、意味の近い上位の層。
-    let words: Vec<String> = query_terms(topic);
-    let words: Vec<&String> = words.iter().filter(|t| !words.iter().any(|u| u != *t && u.contains(t.as_str()))).collect();
+    let words = whole_words(&query_terms(topic));
     let views = query::views(conn, &r.hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>())?;
     let cover = |h: &Hit| {
         views.get(&h.id).map_or(0, |v| {
@@ -246,7 +284,7 @@ fn search_by_content(ws: &Workspace, a: &SearchArgs) -> am_store::Result<Ranked>
     let identifiers = if a.mode == "semantic" { vec![] } else { exact_identifiers(&a.query) };
     let mut semantic = Semantic { exact_identifiers: !identifiers.is_empty(), ..Default::default() };
     if a.query.trim().is_empty() {
-        return Ok(Ranked { hits: vec![], terms, semantic });
+        return Ok(Ranked { terms, semantic, ..Default::default() });
     }
     let conn = ws.conn();
 
@@ -408,36 +446,30 @@ fn search_by_content(ws: &Workspace, a: &SearchArgs) -> am_store::Result<Ranked>
         }
     }
 
-    // 学習tags（§6.5）と検索由来タグ。どちらも順位に少し足し、本文で当たらない記憶も2件までは候補に入れる。
-    // 検索由来タグは「この語で探して選ばれた」実績で、tagsを書かなくても思い出せるようにする。
-    let tags = query::learned_tags(conn, &terms)?;
-    let strengths = useful::strengths(&tags);
-    let recalls = useful::recall_strengths(&tags);
-    let in_base: std::collections::HashSet<String> = base.iter().map(|h| h.id.clone()).collect();
-    for h in base.iter_mut() {
-        if let Some(s) = strengths.get(&h.id) {
-            h.learned = s.clone();
+    // 問いの語が一つも部屋に出てこないなら「無い」と返す。近いだけの記録を答えのように並べない（V7）。
+    let whole = whole_words(&terms);
+    let absent = if a.mode == "semantic" { vec![] } else { absent_words(conn, whole.clone(), &fts)? };
+    if !whole.is_empty() && absent.len() == whole.len() && file_rank.is_empty() {
+        let hits = if identifiers.is_empty() { chosen_before(conn, &terms, &a.filter)? } else { vec![] };
+        // 「翻訳会社」が無くても「翻訳」の記録は手掛かりになる。意味の近さだけで選ぶと無関係な記録が並んだ
+        // （「髪飾り素材集」で「V7 髪4部と斜め顔の頬」。V7を使わせた codex・antigravity・sonnet がそろって挙げた）。
+        let new = |id: &str| !hits.iter().any(|h| h.id == id);
+        let mut near: Vec<(String, Option<String>)> = fts
+            .iter()
+            .filter(|r| new(&r.id))
+            .filter_map(|r| terms.iter().filter(|t| r.body_folded.contains(t.as_str())).max_by_key(|t| t.chars().count()).map(|t| (r.id.clone(), Some(t.clone()))))
+            .take(3)
+            .collect();
+        if near.is_empty() {
+            let floor = semantic_only_floor(&vec_hits);
+            near = vec_hits.iter().filter(|(id, s)| *s >= floor && new(id)).take(3).map(|(id, _)| (id.clone(), None)).collect();
         }
-        if let Some(r) = recalls.get(&h.id) {
-            h.recall = r.clone();
-        }
+        return Ok(Ranked { hits, terms, semantic, absent, nothing: true, near });
     }
-    let key = |h: &Hit| h.score + useful::bonus(&h.learned) + useful::recall_bonus(&h.recall);
-    let mut extra: Vec<Hit> = vec![];
-    let candidates: std::collections::HashSet<String> = strengths.keys().chain(recalls.keys()).cloned().collect();
-    if !candidates.is_empty() {
-        let allowed: std::collections::HashSet<String> = query::eligible_ids(conn, &a.filter, candidates.iter().cloned().collect())?.into_iter().collect();
-        for id in candidates.iter().filter(|id| !in_base.contains(*id) && allowed.contains(*id)) {
-            let learned = strengths.get(id).cloned().unwrap_or_default();
-            let recall = recalls.get(id).cloned().unwrap_or_default();
-            let mut reasons: Vec<String> = learned.iter().map(|(t, _)| format!("learned_tag:{t}")).collect();
-            reasons.extend(recall.iter().map(|(t, _)| format!("recalled_tag:{t}")));
-            extra.push(Hit { id: id.clone(), score: 0.0, reasons, learned, recall });
-        }
-        extra.sort_by(|x, y| key(y).partial_cmp(&key(x)).unwrap_or(std::cmp::Ordering::Equal).then(x.id.cmp(&y.id)));
-        extra.truncate(useful::LEARNED_ONLY_SLOTS);
-    }
-    base.extend(extra);
+    // 知らせるのは、問いに一語として書かれた語だけ（文の一部をつないだ語は、言い回しの違いで無いことがある）。
+    let written = crate::terms::normalize(&a.query);
+    let written: std::collections::HashSet<&str> = written.split_whitespace().collect();
+    let absent: Vec<String> = absent.into_iter().filter(|w| written.contains(w.as_str())).collect();
     if !identifiers.is_empty() {
         // 識別子だけの問い合わせでは、過去の学習語も文字一致の代わりにはしない。
         let ids: Vec<String> = base.iter().map(|h| h.id.clone()).collect();
@@ -457,10 +489,35 @@ fn search_by_content(ws: &Workspace, a: &SearchArgs) -> am_store::Result<Ranked>
         let rows = st.query_map([], |r| r.get(0))?;
         rows.collect::<Result<_, _>>()?
     };
-    let rank = |h: &Hit| key(h) + file_rank.get(&h.id).copied().unwrap_or(0.0) - if resolved.contains(&h.id) { 0.15 } else { 0.0 };
+    let rank = |h: &Hit| h.score + file_rank.get(&h.id).copied().unwrap_or(0.0) - if resolved.contains(&h.id) { 0.15 } else { 0.0 };
     base.sort_by(|x, y| rank(y).partial_cmp(&rank(x)).unwrap_or(std::cmp::Ordering::Equal).then(x.id.cmp(&y.id)));
     base.truncate(a.top_k);
-    Ok(Ranked { hits: base, terms, semantic })
+    Ok(Ranked { hits: base, terms, semantic, absent, ..Default::default() })
+}
+
+/// 前にこの語で探して選ばれた記憶（本文にその語が無くても思い出せる）。2件まで。
+///
+/// V6までは、覚えた語を全ての検索の順位にも足していた。過去の238の問いを流し直すと、足すほど読まれた記録が下がった
+/// （MRR 加点なし0.631・×1 0.595・×2 0.493、×1で下がった63・上がった15。examples/replay_search.rs、2026-12-23）ので、本文で当たる問いの順位には使わない（V7）。
+fn chosen_before(conn: &rusqlite::Connection, terms: &[String], filter: &Filter) -> am_store::Result<Vec<Hit>> {
+    let tags = query::learned_tags(conn, terms)?;
+    let strengths = useful::strengths(&tags);
+    let recalls = useful::recall_strengths(&tags);
+    let ids: std::collections::BTreeSet<String> = strengths.keys().chain(recalls.keys()).cloned().collect();
+    let mut hits: Vec<Hit> = query::eligible_ids(conn, filter, ids.into_iter().collect())?
+        .into_iter()
+        .map(|id| {
+            let learned = strengths.get(&id).cloned().unwrap_or_default();
+            let recall = recalls.get(&id).cloned().unwrap_or_default();
+            let mut reasons: Vec<String> = learned.iter().map(|(t, _)| format!("learned_tag:{t}")).collect();
+            reasons.extend(recall.iter().map(|(t, _)| format!("recalled_tag:{t}")));
+            Hit { id, score: 0.0, reasons, learned, recall }
+        })
+        .collect();
+    let strongest = |h: &Hit| h.learned.iter().chain(&h.recall).map(|(_, s)| *s).fold(0.0, f64::max);
+    hits.sort_by(|x, y| strongest(y).partial_cmp(&strongest(x)).unwrap_or(std::cmp::Ordering::Equal).then(x.id.cmp(&y.id)));
+    hits.truncate(2);
+    Ok(hits)
 }
 
 fn semantic_only_floor(scores: &[(String, f64)]) -> f64 {

@@ -64,10 +64,12 @@ From the same review (ChatGPT's count of the session logs, 2026-12-14; not re-co
   It was a static reading: nothing was built or run, and the counts on this page could not be recomputed.
 - **No control group.** Nothing here compares the same work with and without ANTmemory. Better models arrived during the same weeks. The counts show that the room is used, not how much it improves the work.
 - **One user, one main project.** Other rooms of the same user (14 counted on 2026-12-12: 4,047 records, 3,932 searches, 1,217 reads) show similar use, but they are the same person's projects.
-- **Reads with no known reader.** 255 reads in this room (and 587 across all rooms in the 2026-12-12 count) have a connection id with no matching connection row, so the reader is unknown. The cause has not been traced. The cross-agent share above counts only reads with a known reader.
+- **Reads with no known reader.** 255 reads in this room (and 587 across all rooms in the 2026-12-12 count) have a connection id with no matching connection row, so the reader is unknown. An earlier version of this page said the cause had not been traced; that was wrong. All 255 came from `antmemory call`, the one-shot command-line form, which did not record its connection before 6.0.0. Since 6.0.0 there have been none (checked 2026-12-22). The cross-agent share above counts only reads with a known reader.
 - **Events are not work.** Of 46,683 internal events, 81% are automatic `conversation_seen` updates. They do not count prompts, conversations or hours.
 - **"Done" is a state, not a test.** A work card marked done, or a record linked to later work, is the agents' bookkeeping. It does not prove the work succeeded or that the record caused it.
 - **The learned-word check is rough.** "Never appears in the record" is a case-insensitive substring test against the topic, text and tags.
+
+- **What this room showed about its own faults.** Used this long, the room also slowed down and filled up: by 2026-12-23 a search took a median of 12.5 s, and 115 overall goals were posted, most of them single requests. Version 7 addresses both (see the [changelog](../CHANGELOG.md)). The learned words counted in section 1 turned out not to improve the ranking when 238 past queries were replayed, so since version 7 they are only a hint when the text has none of the query's words.
 
 ## 5. Count it yourself
 

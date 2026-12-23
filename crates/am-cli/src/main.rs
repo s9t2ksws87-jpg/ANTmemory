@@ -17,6 +17,7 @@ mod hook;
 mod ipc;
 mod maintain;
 mod migrate;
+mod overall;
 mod record;
 mod parent;
 mod serve;
@@ -63,6 +64,18 @@ enum Cmd {
         client: Option<String>,
         #[arg(long)]
         event: Option<String>,
+    },
+    #[command(about = pick!("全体目標の整理。--keep に残す札を書き、残りを作業の札にする（--apply が無ければ見せるだけ）。", "Tidy overall goals: name the ones to --keep; the rest become work cards (only shown unless --apply)."))]
+    Overall {
+        #[arg(long)]
+        store: String,
+        #[arg(long, value_delimiter = ',')]
+        keep: Vec<String>,
+        #[arg(help = pick!("ユーザーの言葉（理由として履歴に残す）。", "The user's words (kept in the history as the reason)."))]
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        apply: bool,
     },
     #[command(about = pick!("daemonの状態。", "Daemon status."))]
     Status,
@@ -200,6 +213,7 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Cmd::Overall { store, keep, reason, apply } => overall::run(&store, &keep, reason.as_deref(), apply),
         Cmd::Drain => {
             let l = ipc::layout()?;
             println!("{}", ipc::request(&serde_json::json!({ "am": "drain" }), &l, false)?);

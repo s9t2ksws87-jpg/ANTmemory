@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "am-anchor"
-version = "6.0.0"
+version = "7.0.2"
 dependencies = [
  "am-domain",
  "hex",
@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "am-cli"
-version = "6.0.0"
+version = "7.0.2"
 dependencies = [
  "am-anchor",
  "am-domain",
@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "am-domain"
-version = "6.0.0"
+version = "7.0.2"
 dependencies = [
  "hex",
  "serde",
@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "am-embed"
-version = "6.0.0"
+version = "7.0.2"
 dependencies = [
  "am-domain",
  "anyhow",
@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "am-store"
-version = "6.0.0"
+version = "7.0.2"
 dependencies = [
  "am-domain",
  "chrono",
@@ -100,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "am-tools"
-version = "6.0.0"
+version = "7.0.2"
 dependencies = [
  "am-anchor",
  "am-domain",

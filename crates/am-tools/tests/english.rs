@@ -85,6 +85,9 @@ fn every_tool_answers_in_english_with_english_records() {
     let posted = ok(&mut w, &mut s, "post_goal", json!({ "title": "Fix login on mobile", "note": "users report being logged out" }));
     let gid = posted.split_whitespace().find(|w| w.starts_with('g') && w[1..].chars().all(|c| c.is_ascii_digit())).unwrap().to_string();
     ok(&mut w, &mut s, "post_goal", json!({ "title": "Ship version 2", "kind": "overall" }));
+    // A proposal left over from V6 (V7 makes no new ones).
+    let left = am_domain::Proposal { id: "p1".into(), action: "post".into(), goal_id: None, parent: None, title: Some("Ship".into()), quote: String::new(), reason: Some("no quote".into()) };
+    let _p = w.apply(&s.apply_ctx(), am_domain::Command::ProposeGoal(left)).unwrap();
     ok(&mut w, &mut s, "post_goal", json!({ "id": gid, "note": "users on iOS report being logged out" }));
     ok(&mut w, &mut s, "write_context", json!({ "content": "Report: cookie SameSite was the cause on iOS." }));
     ok(&mut w, &mut s, "show_goals", json!({ "id": gid, "trace": true }));

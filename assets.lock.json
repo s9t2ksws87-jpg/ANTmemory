@@ -1,5 +1,5 @@
 {
-  "version": "6.0.0",
+  "version": "7.0.2",
   "onnxruntime_archive": {
     "url": "https://github.com/microsoft/onnxruntime/releases/download/v1.31.0/onnxruntime-win-x64-1.31.0.zip",
     "sha256": "3958d8a44984160692c1b4ffd0de3cb48f8c39f9d34bb31e433db06e30b82195"

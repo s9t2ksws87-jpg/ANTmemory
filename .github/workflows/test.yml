@@ -38,6 +38,8 @@ jobs:
         run: python scripts/smoke_mcp.py --migration
       - name: MCP smoke in English
         run: python scripts/smoke_mcp.py --lang en
+      - name: Client setup script
+        run: python scripts/test_setup_clients.py
       - name: Compatibility launcher syntax
         run: node --check bin/ant-memory.mjs
       - name: Lockfile unchanged

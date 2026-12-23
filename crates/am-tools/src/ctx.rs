@@ -37,6 +37,10 @@ pub struct Workspace {
     /// 通常toolの間だけ収集する。viewer等の読取りではDBへ書かない。
     pub(crate) anchor_observations: Option<Vec<am_domain::AnchorObservation>>,
     pub(crate) hook_tickets: HashMap<String, crate::hooks::Ticket>,
+    /// 圧縮されたが、続きをまだ渡していない会話（`hooks::resume_text`）。
+    pub(crate) resume_due: std::collections::HashSet<String>,
+    /// `/clear` された会話と、その時の世代。圧縮と違い、話が変わるので作業先を持ち越さない（`Session::sync_generation`）。
+    pub(crate) cleared: HashMap<String, i64>,
     /// 「みんなが触るファイル」の切れ目（`query::hub_cut`）と、それを数えた時刻。検索の結果ごとに数え直さない。
     hub: std::cell::Cell<Option<(Instant, Option<i64>)>>,
 }
@@ -61,7 +65,7 @@ impl Workspace {
         } else {
             query::meta(store.reader(), "active_model_id")?.unwrap_or_else(|| am_store::v3read::MODEL_ID.to_string())
         };
-        Ok(Workspace { slug: slug.to_string(), root, store, model_id, embedder, embed_note, resolver: None, anchor_deadline: None, touched: HashMap::new(), notify_write: None, facility: None, anchor_observations: None, hook_tickets: HashMap::new(), hub: std::cell::Cell::new(None) })
+        Ok(Workspace { slug: slug.to_string(), root, store, model_id, embedder, embed_note, resolver: None, anchor_deadline: None, touched: HashMap::new(), notify_write: None, facility: None, anchor_observations: None, hook_tickets: HashMap::new(), resume_due: Default::default(), cleared: HashMap::new(), hub: std::cell::Cell::new(None) })
     }
 
     pub fn resolver(&mut self) -> Option<&mut Resolver> {
@@ -208,7 +212,8 @@ pub struct Session {
     /// 接続時の案内（MCPの instructions）に載せた板。案内を会話に入れ続けるclientの接続だけが持つ（V6）。
     /// show_board は、これと同じ行を畳む（`board::fold_entry`）。
     pub entry_board: Option<String>,
-    /// C2 の同じ文脈世代で、検索の末尾に実際に出した1行（V6）。同じなら次の検索では繰り返さない。
+    /// 検索の末尾に実際に出した1行。同じなら次の検索では繰り返さない（V6はC2だけ、V7から全ての接続）。
+    /// 入室・圧縮・clear・作業先の変化でまた出す。
     pub footer_shown: Option<String>,
     /// workspaceのlockを持たずに済ませた照合。対象rootと終了条件も結び付け、その呼出しの中でだけ使う。
     pub preverified: Option<PreverifiedQuote>,
@@ -267,6 +272,20 @@ impl Session {
         self.footer_shown = None;
     }
 
+    /// 会話の分からない接続での入室（show_board）。前の会話の作業先を持ち越さない。
+    /// Hermes は常駐の1本の接続を複数の会話で使うので、前の会話が掲げた札が次の会話の作業先になり、
+    /// 無関係なメモがその札の報告に結ばれていた（2026-12-23、sonnet 5.6 に使わせて見つけた）。
+    /// 会話の分かる接続では何もしない。
+    pub fn enter_room(&mut self) {
+        if self.conversation.is_some() {
+            return;
+        }
+        self.held = None;
+        self.memory_held.clear();
+        self.footer_shown = None;
+        self.focus = None;
+    }
+
     /// 「役に立った」を数える単位。会話が分かればそれ、分からなければ接続。
     pub fn scope_key(&self) -> String {
         self.conversation_id().unwrap_or_else(|| format!("conn:{}", self.conn_id))
@@ -297,7 +316,7 @@ impl Session {
     /// 作業先は接続ごとに持つので、daemonの入替えや再接続で消える。会話が分かるclientでは、
     /// 同じ会話が掲げて今も掲示中の作業の札があれば、接続の最初の呼出しで一度だけ戻す
     /// （Agentは札を掲げたつもりのまま、報告が札に結ばれなくなるのを防ぐ）。
-    /// 圧縮・clearの後（`sync_generation`）や、明示的に外した後は戻さない。
+    /// clearの後（`sync_generation`）や、明示的に外した後は戻さない。
     pub fn restore_focus(&mut self, ws: &Workspace) {
         if std::mem::replace(&mut self.focus_checked, true) || self.focus.is_some() {
             return;
@@ -313,13 +332,19 @@ impl Session {
             .ok();
     }
 
-    /// 会話の世代が進んでいたら（圧縮・clear）、焦点と保持版を捨てる。
+    /// 会話の世代が進んでいたら（圧縮・clear）、表示済みの判定を捨てて見せ直す。
+    ///
+    /// 作業先は、圧縮では保つ。同じ会話が同じ作業を続けているだけなのに、V6までは圧縮のたびに外していたので、
+    /// その後の記録が札に結ばれなかった。実利用の部屋で12月に掲げた札のうち、「報告なし」なのに同じ会話が
+    /// 期間中に記録を書いていた176枚は、すべて間に圧縮（かclear）があった（2026-12-23）。
     pub fn sync_generation(&mut self, ws: &Workspace) -> bool {
         let Some(id) = self.conversation_id() else { return false };
         let gen = query::conversation_gen(ws.conn(), &id).ok().flatten();
         let changed = self.gen_seen.is_some() && gen != self.gen_seen;
         if changed {
-            self.focus = None;
+            if gen.is_some() && ws.cleared.get(&id).copied() == gen {
+                self.focus = None;
+            }
             self.held = None;
             self.memory_held.clear();
             self.footer_shown = None;
